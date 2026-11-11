@@ -997,7 +997,7 @@ pub(crate) async fn insert_images_as_context(
     editor: Entity<Editor>,
     mention_set: Entity<MentionSet>,
     workspace: WeakEntity<Workspace>,
-    cx: &mut gpui::AsyncWindowContext,
+    cx: &mut gpui::AsyncApp,
 ) {
     if images.is_empty() {
         return;
@@ -1008,19 +1008,21 @@ pub(crate) async fn insert_images_as_context(
             name: name.to_string(),
         };
         let replacement_text = mention_uri.as_link().to_string();
-        let Some((text_anchor, multibuffer_anchor)) = editor
-            .update_in(cx, |editor, window, cx| {
-                let snapshot = editor.snapshot(window, cx);
-                let (cursor_anchor, buffer_snapshot) = snapshot
-                    .buffer_snapshot()
-                    .anchor_to_buffer_anchor(editor.selections.newest_anchor().start)
-                    .unwrap();
-                let text_anchor = cursor_anchor.bias_left(buffer_snapshot);
-                let multibuffer_anchor = snapshot.buffer_snapshot().anchor_in_excerpt(text_anchor);
-                editor.insert(&format!("{replacement_text} "), window, cx);
-                (text_anchor, multibuffer_anchor)
+        let Some((text_anchor, multibuffer_anchor)) =
+            cx.with_window(editor.entity_id(), |window, cx| {
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    let (cursor_anchor, buffer_snapshot) = snapshot
+                        .buffer_snapshot()
+                        .anchor_to_buffer_anchor(editor.selections.newest_anchor().start)
+                        .unwrap();
+                    let text_anchor = cursor_anchor.bias_left(buffer_snapshot);
+                    let multibuffer_anchor =
+                        snapshot.buffer_snapshot().anchor_in_excerpt(text_anchor);
+                    editor.insert(&format!("{replacement_text} "), window, cx);
+                    (text_anchor, multibuffer_anchor)
+                })
             })
-            .ok()
         else {
             break;
         };
@@ -1034,28 +1036,29 @@ pub(crate) async fn insert_images_as_context(
             snapshot.anchor_before(start_anchor.to_offset(&snapshot) + content_len)
         });
         let image = Arc::new(image);
-        let Ok(Some((crease_id, tx, crease_entity))) = cx.update(|window, cx| {
-            insert_crease_for_mention(
-                text_anchor,
-                content_len,
-                name.clone(),
-                IconName::Image.path().into(),
-                None,
-                None,
-                None,
-                Some(Task::ready(Ok(image.clone())).shared()),
-                editor.clone(),
-                window,
-                cx,
-            )
-        }) else {
+        let Some(Some((crease_id, tx, crease_entity))) =
+            cx.with_window(editor.entity_id(), |window, cx| {
+                insert_crease_for_mention(
+                    text_anchor,
+                    content_len,
+                    name.clone(),
+                    IconName::Image.path().into(),
+                    None,
+                    None,
+                    None,
+                    Some(Task::ready(Ok(image.clone())).shared()),
+                    editor.clone(),
+                    window,
+                    cx,
+                )
+            })
+        else {
             continue;
         };
         let task = cx
             .spawn(async move |cx| {
                 let image = cx
-                    .update(|_, cx| LanguageModelImage::from_image(image, cx))
-                    .map_err(|e| e.to_string())?
+                    .update(|cx| LanguageModelImage::from_image(image, cx))
                     .await;
                 drop(tx);
                 if let Some(image) = image {

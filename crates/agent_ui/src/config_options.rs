@@ -40,6 +40,23 @@ pub struct ConfigOptionsView {
 }
 
 impl ConfigOptionsView {
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        for selector in &self.selectors {
+            selector.update(cx, |selector, cx| {
+                let entity_id = cx.entity_id();
+                cx.set_entity_window(entity_id, Some(window.window_handle()));
+                if let Some(picker) = &selector.picker {
+                    cx.set_entity_window(picker.entity_id(), Some(window.window_handle()));
+                }
+                if let Some(handle) = &selector.picker_handle {
+                    handle.hide(cx);
+                }
+            });
+        }
+    }
+
     pub fn new(
         config_options: Rc<dyn AgentSessionConfigOptions>,
         agent_server: Rc<dyn AgentServer>,

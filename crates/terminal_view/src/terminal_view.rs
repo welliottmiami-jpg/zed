@@ -166,6 +166,7 @@ pub struct TerminalView {
     rename_editor: Option<Entity<Editor>>,
     rename_editor_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
+    focus_subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
 }
 
@@ -221,6 +222,22 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        self.focus_subscriptions = vec![
+            cx.on_focus_in(&self.focus_handle, window, |this, window, cx| {
+                this.focus_in(window, cx)
+            }),
+            cx.on_focus_out(&self.focus_handle, window, |this, _, window, cx| {
+                this.focus_out(window, cx)
+            }),
+        ];
+        if let Some(editor) = &self.rename_editor {
+            editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+        }
+    }
+
     ///Create a new Terminal in the current working directory or the user's home directory
     pub fn deploy(
         workspace: &mut Workspace,
@@ -280,9 +297,8 @@ impl TerminalView {
             )
         });
 
+        let focus_subscriptions = vec![focus_in, focus_out];
         let subscriptions = vec![
-            focus_in,
-            focus_out,
             cx.observe(&blink_manager, |_, _, cx| cx.notify()),
             cx.observe_global::<SettingsStore>(Self::settings_changed),
         ];
@@ -316,6 +332,7 @@ impl TerminalView {
             rename_editor: None,
             rename_editor_subscription: None,
             _subscriptions: subscriptions,
+            focus_subscriptions,
             _terminal_subscriptions: terminal_subscriptions,
         }
     }

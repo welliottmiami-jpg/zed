@@ -681,7 +681,8 @@ impl<'a, T: 'static> Context<'a, T> {
         window: &Window,
         mut f: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let window_handle = window.handle;
+        let entity_id = self.entity_id();
+        self.ensure_window(entity_id, window.handle.id);
         let view = self.weak_entity();
         let (subscription, activate) = self.global_observers.insert_pending(
             TypeId::of::<G>(),
@@ -693,7 +694,7 @@ impl<'a, T: 'static> Context<'a, T> {
                 // If the window is unavailable (e.g. temporarily taken during a
                 // nested update, or already closed), skip this notification but
                 // keep the observer alive so it can fire on future changes.
-                let Ok(entity_alive) = window_handle.update(cx, |_, window, cx| {
+                let Some(entity_alive) = cx.with_window(entity_id, |window, cx| {
                     view.update(cx, |view, cx| f(view, window, cx)).is_ok()
                 }) else {
                     return true;

@@ -54,6 +54,18 @@ impl AgentDiffPane {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>> {
+        if let Some(target) = workspace
+            .read_with(cx, |workspace, cx| workspace.window_handle(cx))?
+            .filter(|target| *target != window.window_handle())
+        {
+            return target.update(cx, |_, window, cx| {
+                window.activate_window();
+                if let Some(workspace) = workspace.upgrade() {
+                    Workspace::activate_in_window(&workspace, window, cx);
+                }
+                Self::deploy(thread, workspace, window, cx)
+            })?;
+        }
         workspace.update(cx, |workspace, cx| {
             Self::deploy_in_workspace(thread, workspace, window, cx)
         })

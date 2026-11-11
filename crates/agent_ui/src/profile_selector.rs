@@ -65,6 +65,15 @@ pub struct ProfileSelector {
 }
 
 impl ProfileSelector {
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        if let Some(picker) = &self.picker {
+            cx.set_entity_window(picker.entity_id(), Some(window.window_handle()));
+        }
+        self.picker_handle.hide(cx);
+    }
+
     pub fn new(
         fs: Arc<dyn Fs>,
         provider: Arc<dyn ProfileProvider>,

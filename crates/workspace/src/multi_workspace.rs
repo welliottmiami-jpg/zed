@@ -339,6 +339,9 @@ impl MultiWorkspace {
     }
 
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        cx.set_entity_window(workspace.entity_id(), Some(window.window_handle()));
         let release_subscription = cx.on_release(|this: &mut MultiWorkspace, _cx| {
             if let Some(task) = this._serialize_task.take() {
                 task.detach();

@@ -806,6 +806,7 @@ pub enum AcpServerViewEvent {
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
 
 pub struct ConversationView {
+    ui_host: crate::AgentUiHost,
     agent: Rc<dyn AgentServer>,
     connection_store: Entity<AgentConnectionStore>,
     connection_key: Agent,
@@ -836,6 +837,25 @@ pub struct ConversationView {
 }
 
 impl ConversationView {
+    pub(crate) fn ui_host(&self) -> &crate::AgentUiHost {
+        &self.ui_host
+    }
+
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+
+        self.dismiss_notifications(cx);
+        let views: Vec<_> = self
+            .as_connected()
+            .map(|connected| connected.threads.values().cloned().collect())
+            .unwrap_or_default();
+        for view in views {
+            view.update(cx, |view, cx| view.rebind_window(window, cx));
+        }
+        cx.notify();
+    }
+
     pub fn has_auth_methods(&self) -> bool {
         self.as_connected().map_or(false, |connected| {
             connected
@@ -1079,14 +1099,71 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ui_host = crate::AgentUiHost::for_workspace(workspace.clone(), window, cx);
+        Self::new_with_host(
+            agent,
+            connection_store,
+            connection_key,
+            resume_session_id,
+            thread_id,
+            work_dirs,
+            title,
+            initial_content,
+            workspace,
+            project,
+            thread_store,
+            source,
+            ui_host,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn new_with_host(
+        agent: Rc<dyn AgentServer>,
+        connection_store: Entity<AgentConnectionStore>,
+        connection_key: Agent,
+        resume_session_id: Option<acp_v2::SessionId>,
+        thread_id: Option<ThreadId>,
+        work_dirs: Option<PathList>,
+        title: Option<SharedString>,
+        initial_content: Option<AgentInitialContent>,
+        workspace: WeakEntity<Workspace>,
+        project: Entity<Project>,
+        thread_store: Option<Entity<ThreadStore>>,
+        source: AgentThreadSource,
+        ui_host: crate::AgentUiHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+
         let agent_server_store = project.read(cx).agent_server_store().clone();
         let code_span_resolver = AgentCodeSpanResolver::new(&project.downgrade(), cx);
         let mut subscriptions = vec![
-            cx.observe_global_in::<SettingsStore>(window, Self::agent_ui_font_size_changed),
-            cx.observe_global_in::<SettingsStore>(window, Self::invalidate_mermaid_caches),
-            cx.observe_global_in::<AgentUiFontSize>(window, Self::agent_ui_font_size_changed),
-            cx.observe_global_in::<AgentBufferFontSize>(window, Self::agent_ui_font_size_changed),
-            cx.subscribe_in(
+            ui_host.observe_global_in::<SettingsStore, _>(
+                cx,
+                window,
+                Self::agent_ui_font_size_changed,
+            ),
+            ui_host.observe_global_in::<SettingsStore, _>(
+                cx,
+                window,
+                Self::invalidate_mermaid_caches,
+            ),
+            ui_host.observe_global_in::<AgentUiFontSize, _>(
+                cx,
+                window,
+                Self::agent_ui_font_size_changed,
+            ),
+            ui_host.observe_global_in::<AgentBufferFontSize, _>(
+                cx,
+                window,
+                Self::agent_ui_font_size_changed,
+            ),
+            ui_host.subscribe_in(
+                cx,
                 &agent_server_store,
                 window,
                 Self::handle_agent_servers_updated,
@@ -1125,6 +1202,7 @@ impl ConversationView {
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
 
         Self {
+            ui_host: ui_host.clone(),
             agent: agent.clone(),
             connection_store: connection_store.clone(),
             connection_key: connection_key.clone(),
@@ -1135,6 +1213,7 @@ impl ConversationView {
             thread_id,
             root_session_id: resume_session_id.clone(),
             server_state: Self::initial_state(
+                ui_host.clone(),
                 agent.clone(),
                 connection_store,
                 connection_key,
@@ -1290,6 +1369,7 @@ impl ConversationView {
         self.loading_status = None;
 
         let state = Self::initial_state(
+            self.ui_host.clone(),
             self.agent.clone(),
             self.connection_store.clone(),
             self.connection_key.clone(),
@@ -1315,6 +1395,7 @@ impl ConversationView {
     }
 
     fn initial_state(
+        ui_host: crate::AgentUiHost,
         agent: Rc<dyn AgentServer>,
         connection_store: Entity<AgentConnectionStore>,
         connection_key: Agent,
@@ -1324,7 +1405,7 @@ impl ConversationView {
         project: Entity<Project>,
         initial_content: Option<AgentInitialContent>,
         source: AgentThreadSource,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ServerState {
         if project.read(cx).is_via_collab()
@@ -1363,7 +1444,7 @@ impl ConversationView {
         let side = crate::agent_sidebar_side(cx);
         let thread_location = "current_worktree";
 
-        let load_task = cx.spawn_in(window, async move |this, cx| {
+        let load_task = ui_host.spawn(cx, async move |this, cx| {
             let connection = match connect_result.await {
                 Ok(AgentConnectedState { connection, .. }) => connection,
                 Err(err) => {
@@ -1589,6 +1670,7 @@ impl ConversationView {
                 session_capabilities.clone(),
                 self.agent.agent_id(),
             )
+            .with_ui_host(self.ui_host.clone())
         });
 
         let count = thread.read(cx).entries().len();
@@ -1677,7 +1759,8 @@ impl ConversationView {
         }
 
         let subscriptions = vec![
-            cx.subscribe_in(&thread, window, Self::handle_thread_event),
+            self.ui_host
+                .subscribe_in(cx, &thread, window, Self::handle_thread_event),
             cx.observe(&action_log, |_, _, cx| cx.notify()),
         ];
 
@@ -1688,12 +1771,13 @@ impl ConversationView {
                 .is_some()
         {
             let parent_session_id = thread.read(cx).session_id().clone();
-            cx.spawn_in(window, async move |this, cx| {
-                this.update_in(cx, |this, window, cx| {
-                    this.add_subagent_thread_views(&parent_session_id, window, cx);
+            self.ui_host
+                .spawn(cx, async move |this, cx| {
+                    this.update_in(cx, |this, window, cx| {
+                        this.add_subagent_thread_views(&parent_session_id, window, cx);
+                    })
                 })
-            })
-            .detach();
+                .detach();
         }
 
         let profile_selector: Option<Rc<agent::NativeAgentConnection>> =
@@ -1734,6 +1818,7 @@ impl ConversationView {
         let weak = cx.weak_entity();
         cx.new(|cx| {
             ThreadView::new(
+                self.ui_host.clone(),
                 self.thread_id,
                 thread,
                 conversation,
@@ -2381,7 +2466,7 @@ impl ConversationView {
     fn authenticate(
         &mut self,
         method: acp_v2::AuthMethodId,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(workspace) = self.workspace.upgrade() else {
@@ -2413,7 +2498,7 @@ impl ConversationView {
             let project = self.project.clone();
             cx.emit(StateChange);
             cx.notify();
-            self.auth_task = Some(cx.spawn_in(window, {
+            self.auth_task = Some(self.ui_host.spawn(cx, {
                 async move |this, cx| {
                     let result = async {
                         let login = login_task.await?;
@@ -2464,7 +2549,7 @@ impl ConversationView {
         let authenticate = connection.authenticate(method, cx);
         cx.emit(StateChange);
         cx.notify();
-        self.auth_task = Some(cx.spawn_in(window, {
+        self.auth_task = Some(self.ui_host.spawn(cx, {
             async move |this, cx| {
                 let result = authenticate.await;
 
@@ -2659,6 +2744,29 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<()>> {
+        if let Some(target) = workspace
+            .read(cx)
+            .window_handle(cx)
+            .filter(|target| *target != window.window_handle())
+        {
+            return cx.spawn(async move |cx| {
+                target
+                    .update(cx, |_, window, cx| {
+                        window.activate_window();
+                        Workspace::activate_in_window(&workspace, window, cx);
+                        Self::spawn_external_agent_login(
+                            login,
+                            workspace,
+                            project,
+                            method,
+                            previous_attempt,
+                            window,
+                            cx,
+                        )
+                    })?
+                    .await
+            });
+        }
         let Some(terminal_panel) = workspace.read(cx).panel::<TerminalPanel>(cx) else {
             return Task::ready(Err(anyhow!("Terminal panel is unavailable")));
         };
@@ -3577,10 +3685,11 @@ impl ConversationView {
             self.notification_subscriptions
                 .entry(screen_window)
                 .or_insert_with(Vec::new)
-                .push(cx.subscribe_in(&pop_up, window, {
-                    move |this, _, event, window, cx| match event {
+                .push(self.ui_host.subscribe_in(cx, &pop_up, window, {
+                    move |this, _, event, _window, cx| match event {
                         AgentNotificationEvent::Accepted => {
-                            let Some(handle) = window.window_handle().downcast::<MultiWorkspace>()
+                            let Some(handle) =
+                                this.ui_host.editor_window(cx).downcast::<MultiWorkspace>()
                             else {
                                 log::error!("root view should be a MultiWorkspace");
                                 return;
@@ -3667,7 +3776,8 @@ impl ConversationView {
 
             if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
                 let dismiss_if_visible = dismiss_if_visible.clone();
-                subscriptions.push(cx.observe_in(
+                subscriptions.push(self.ui_host.observe_in(
+                    cx,
                     &multi_workspace,
                     window,
                     move |this, _, window, cx| {
@@ -3681,7 +3791,8 @@ impl ConversationView {
                 .upgrade()
                 .and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
             {
-                subscriptions.push(cx.subscribe_in(
+                subscriptions.push(self.ui_host.subscribe_in(
+                    cx,
                     &panel,
                     window,
                     move |this, _, event: &AgentPanelEvent, window, cx| match event {
@@ -3823,7 +3934,7 @@ impl ConversationView {
         })
     }
 
-    pub(crate) fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn logout(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.supports_logout() {
             return;
         }
@@ -3838,7 +3949,7 @@ impl ConversationView {
             return;
         };
         let logout = connection.logout(cx);
-        self.auth_task = Some(cx.spawn_in(window, {
+        self.auth_task = Some(self.ui_host.spawn(cx, {
             async move |this, cx| {
                 let result = logout.await;
                 this.update_in(cx, |this, window, cx| {

@@ -850,6 +850,236 @@ pub struct Sidebar {
     cross_channel_import_channels: Vec<SharedString>,
 }
 
+struct CompanionWindowDelegate(WeakEntity<Sidebar>);
+
+impl agent_ui::AgentWindowDelegate for CompanionWindowDelegate {
+    fn toggle_thread_switcher(
+        &self,
+        host: Entity<agent_ui::AgentWindow>,
+        select_last: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let sidebar = self.0.clone();
+        let host = host.downgrade();
+        let target = window.window_handle();
+        cx.defer(move |cx| {
+            target
+                .update(cx, |_, window, cx| {
+                    let Some(host) = host.upgrade() else {
+                        return;
+                    };
+                    if let Some(switcher) = host
+                        .read(cx)
+                        .overlay()
+                        .and_then(|view| view.downcast::<ThreadSwitcher>().ok())
+                    {
+                        switcher.update(cx, |switcher, cx| {
+                            if select_last {
+                                switcher.select_last(cx);
+                            } else {
+                                switcher.cycle_selection(cx);
+                            }
+                        });
+                        return;
+                    }
+                    let Some(workspace) = host.read(cx).workspace().upgrade() else {
+                        return;
+                    };
+                    let Some(sidebar) = sidebar.upgrade() else {
+                        return;
+                    };
+                    let entries = companion_switcher_entries(sidebar.read(cx), &workspace, cx);
+                    if entries.len() < 2 {
+                        return;
+                    }
+                    let panel = workspace.read(cx).panel::<AgentPanel>(cx);
+                    let original = panel.as_ref().map(|panel| {
+                        let state = panel.read(cx);
+                        (
+                            panel.clone(),
+                            state.active_thread_id(cx),
+                            state.active_terminal_id(),
+                        )
+                    });
+                    let switcher =
+                        cx.new(|cx| ThreadSwitcher::new(entries, select_last, window, cx));
+                    let initial = switcher
+                        .read(cx)
+                        .selected_entry()
+                        .map(ThreadSwitcherEntry::selection);
+                    let weak_host = host.downgrade();
+                    let focus = switcher.focus_handle(cx);
+                    let subscription =
+                        cx.subscribe(&switcher, move |_, event: &ThreadSwitcherEvent, cx| {
+                            target
+                                .update(cx, |_, window, cx| {
+                                    let Some(host) = weak_host.upgrade() else {
+                                        return;
+                                    };
+                                    match event {
+                                        ThreadSwitcherEvent::Preview(selection) => {
+                                            activate_companion_selection(
+                                                selection, false, window, cx,
+                                            );
+                                            focus.focus(window, cx);
+                                        }
+                                        ThreadSwitcherEvent::Confirmed(selection) => {
+                                            if let ThreadSwitcherSelection::Thread {
+                                                metadata,
+                                                ..
+                                            } = selection
+                                            {
+                                                sidebar.update(cx, |sidebar, _| {
+                                                    sidebar
+                                                        .record_thread_access(&metadata.thread_id)
+                                                });
+                                            }
+                                            host.update(cx, |host, cx| {
+                                                host.set_overlay(None, Vec::new(), cx)
+                                            });
+                                            activate_companion_selection(
+                                                selection, true, window, cx,
+                                            );
+                                        }
+                                        ThreadSwitcherEvent::Dismissed => {
+                                            host.update(cx, |host, cx| {
+                                                host.set_overlay(None, Vec::new(), cx)
+                                            });
+                                            if let Some((panel, thread_id, terminal_id)) = &original
+                                            {
+                                                panel.update(cx, |panel, cx| {
+                                                    if let Some(thread_id) = thread_id {
+                                                        panel.activate_retained_thread(
+                                                            *thread_id, true, window, cx,
+                                                        );
+                                                    } else if let Some(terminal_id) = terminal_id {
+                                                        panel.activate_terminal(
+                                                            *terminal_id,
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                })
+                                .log_err();
+                        });
+                    host.update(cx, |host, cx| {
+                        host.set_overlay(Some(switcher.clone().into()), vec![subscription], cx)
+                    });
+                    if let Some(initial) = initial {
+                        activate_companion_selection(&initial, false, window, cx);
+                    }
+                    switcher.focus_handle(cx).focus(window, cx);
+                })
+                .log_err();
+        });
+    }
+    fn cycle_thread(
+        &self,
+        host: Entity<agent_ui::AgentWindow>,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let sidebar = self.0.clone();
+        let host = host.downgrade();
+        let target = window.window_handle();
+        cx.defer(move |cx| {
+            target
+                .update(cx, |_, window, cx| {
+                    let Some(host) = host.upgrade() else {
+                        return;
+                    };
+                    let Some(workspace) = host.read(cx).workspace().upgrade() else {
+                        return;
+                    };
+                    let Some(sidebar) = sidebar.upgrade() else {
+                        return;
+                    };
+                    let entries = companion_switcher_entries(sidebar.read(cx), &workspace, cx);
+                    if entries.is_empty() {
+                        return;
+                    }
+                    let current = workspace
+                        .read(cx)
+                        .panel::<AgentPanel>(cx)
+                        .and_then(|panel| {
+                            let panel = panel.read(cx);
+                            entries.iter().position(|entry| match entry {
+                                ThreadSwitcherEntry::Thread(entry) => {
+                                    panel.active_thread_id(cx) == Some(entry.metadata.thread_id)
+                                }
+                                ThreadSwitcherEntry::Terminal(entry) => {
+                                    panel.active_terminal_id() == Some(entry.metadata.terminal_id)
+                                }
+                            })
+                        });
+                    let next = match current {
+                        Some(current) if forward => (current + 1) % entries.len(),
+                        Some(current) => (current + entries.len() - 1) % entries.len(),
+                        None if forward => 0,
+                        None => entries.len() - 1,
+                    };
+                    if let Some(entry) = entries.get(next) {
+                        let selection = entry.selection();
+                        if let ThreadSwitcherSelection::Thread { metadata, .. } = &selection {
+                            sidebar.update(cx, |sidebar, _| {
+                                sidebar.record_thread_access(&metadata.thread_id)
+                            });
+                        }
+                        activate_companion_selection(&selection, true, window, cx);
+                    }
+                })
+                .log_err();
+        });
+    }
+}
+
+fn companion_switcher_entries(
+    sidebar: &Sidebar,
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Vec<ThreadSwitcherEntry> {
+    sidebar
+        .mru_entries_for_switcher(cx)
+        .into_iter()
+        .filter(|entry| match entry.selection() {
+            ThreadSwitcherSelection::Thread {
+                workspace: owner, ..
+            } => &owner == workspace,
+            ThreadSwitcherSelection::Terminal {
+                workspace: ThreadEntryWorkspace::Open(owner),
+                ..
+            } => &owner == workspace,
+            ThreadSwitcherSelection::Terminal { .. } => false,
+        })
+        .collect()
+}
+
+fn activate_companion_selection(
+    selection: &ThreadSwitcherSelection,
+    focus: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match selection {
+        ThreadSwitcherSelection::Thread {
+            metadata,
+            workspace,
+        } => Sidebar::load_agent_thread_in_workspace(workspace, metadata, focus, window, cx),
+        ThreadSwitcherSelection::Terminal {
+            metadata,
+            workspace: ThreadEntryWorkspace::Open(workspace),
+        } => Sidebar::load_agent_terminal_in_workspace(workspace, metadata, focus, window, cx),
+        ThreadSwitcherSelection::Terminal { .. } => {}
+    }
+}
+
 impl Sidebar {
     pub fn new(
         multi_workspace: Entity<MultiWorkspace>,
@@ -1166,6 +1396,8 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let delegate = Rc::new(CompanionWindowDelegate(cx.weak_entity()));
+        agent_panel.update(cx, |panel, _| panel.set_window_delegate(delegate));
         let workspace = workspace.downgrade();
         cx.subscribe_in(
             agent_panel,

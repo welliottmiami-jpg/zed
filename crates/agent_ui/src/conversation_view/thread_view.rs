@@ -731,6 +731,7 @@ impl PermissionSelection {
 }
 
 pub struct ThreadView {
+    ui_host: crate::AgentUiHost,
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
     pub parent_session_id: Option<acp_v2::SessionId>,
@@ -822,6 +823,52 @@ impl Focusable for ThreadView {
 }
 
 impl ThreadView {
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+
+        self.entry_view_state
+            .update(cx, |state, cx| state.rebind_window(window, cx));
+        self.title_editor
+            .update(cx, |editor, cx| editor.rebind_window(window, cx));
+        self.permission_dropdown_handle.hide(cx);
+        self.add_context_menu_handle.hide(cx);
+        self.thinking_effort_menu_handle.hide(cx);
+        self.fast_mode_menu_handle.hide(cx);
+        if let Some(selector) = &self.mode_selector {
+            selector.read(cx).menu_handle().hide(cx);
+        }
+        if let Some(selector) = &self.model_selector {
+            selector.update(cx, |selector, cx| selector.rebind_window(window, cx));
+        }
+        if let Some(selector) = &self.profile_selector {
+            selector.update(cx, |selector, cx| selector.rebind_window(window, cx));
+        }
+        if let Some(options) = &self.config_options_view {
+            options.update(cx, |options, cx| options.rebind_window(window, cx));
+        }
+        self.message_editor
+            .update(cx, |editor, cx| editor.rebind_window(window, cx));
+        for entry in self.message_queue.iter() {
+            entry
+                .editor
+                .update(cx, |editor, cx| editor.rebind_window(window, cx));
+        }
+        if let Some(editor) = &self.thread_feedback.comments_editor {
+            editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+        }
+        if let Some(search) = &self.thread_search_bar {
+            search.update(cx, |search, cx| {
+                let entity_id = cx.entity_id();
+                cx.set_entity_window(entity_id, Some(window.window_handle()));
+                search
+                    .query_editor
+                    .update(cx, |editor, cx| editor.rebind_window(window, cx));
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         if self.parent_session_id.is_some() {
             self.focus_handle.clone()
@@ -900,6 +947,21 @@ pub fn open_markdown_in_workspace(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<()>> {
+    if let Some(target) = workspace
+        .read(cx)
+        .window_handle(cx)
+        .filter(|target| *target != window.window_handle())
+    {
+        return cx.spawn(async move |cx| {
+            target
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    Workspace::activate_in_window(&workspace, window, cx);
+                    open_markdown_in_workspace(title, markdown, workspace, window, cx)
+                })?
+                .await
+        });
+    }
     let markdown_language_task = workspace
         .read(cx)
         .app_state()
@@ -1005,6 +1067,7 @@ impl ThreadView {
     }
 
     pub(crate) fn new(
+        ui_host: crate::AgentUiHost,
         root_thread_id: ThreadId,
         thread: Entity<AcpThread>,
         conversation: Entity<super::Conversation>,
@@ -1030,6 +1093,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
@@ -1055,7 +1121,7 @@ impl ThreadView {
         let mut show_external_source_prompt_warning = false;
 
         let message_editor = cx.new(|cx| {
-            let mut editor = MessageEditor::new(
+            let mut editor = MessageEditor::new_with_host(
                 workspace.clone(),
                 project.clone(),
                 thread_store,
@@ -1066,6 +1132,7 @@ impl ThreadView {
                     min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
                     max_lines: Some(AgentSettings::get_global(cx).set_message_editor_max_lines()),
                 },
+                ui_host.clone(),
                 window,
                 cx,
             );
@@ -1148,17 +1215,24 @@ impl ThreadView {
                 editor
             });
             let version = Self::title_editor_version(editor.read(cx), cx);
-            subscriptions.push(cx.subscribe_in(&editor, window, Self::handle_title_editor_event));
+            subscriptions.push(ui_host.subscribe_in(
+                cx,
+                &editor,
+                window,
+                Self::handle_title_editor_event,
+            ));
             (editor, version)
         };
 
-        subscriptions.push(cx.subscribe_in(
+        subscriptions.push(ui_host.subscribe_in(
+            cx,
             &entry_view_state,
             window,
             Self::handle_entry_view_event,
         ));
 
-        subscriptions.push(cx.subscribe_in(
+        subscriptions.push(ui_host.subscribe_in(
+            cx,
             &message_editor,
             window,
             Self::handle_message_editor_event,
@@ -1254,6 +1328,7 @@ impl ThreadView {
             .map(|(submission_id, _)| submission_id)
             .collect();
         let mut this = Self {
+            ui_host: ui_host.clone(),
             root_thread_id,
             session_id,
             parent_session_id,
@@ -2278,7 +2353,7 @@ impl ThreadView {
         &mut self,
         message_editor: Entity<MessageEditor>,
         command_name: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Resolve the editor contents before clearing it: the resolve task
@@ -2288,47 +2363,49 @@ impl ThreadView {
         self.thread_feedback.clear();
         self.editing_message.take();
 
-        cx.spawn_in(window, async move |this, cx| {
-            let (mut content, tracked_buffers) = contents.await?;
+        self.ui_host
+            .spawn(cx, async move |this, cx| {
+                let (mut content, tracked_buffers) = contents.await?;
 
-            cx.update(|window, cx| {
-                message_editor.update(cx, |message_editor, cx| {
-                    message_editor.clear(window, cx);
-                });
-            })?;
+                cx.update(|window, cx| {
+                    message_editor.update(cx, |message_editor, cx| {
+                        message_editor.clear(window, cx);
+                    });
+                })?;
 
-            // Strip the leading `/command` from the first text block; whatever
-            // remains (including any later mention blocks) becomes the queued
-            // follow-up message.
-            if let Some(acp_v2::ContentBlock::Text(text_content)) = content.first_mut() {
-                text_content.text = strip_leading_command(&text_content.text, &command_name);
-            }
-            if matches!(
-                content.first(),
-                Some(acp_v2::ContentBlock::Text(text)) if text.text.trim().is_empty()
-            ) {
-                content.remove(0);
-            }
-
-            let command_block =
-                acp_v2::ContentBlock::Text(acp_v2::TextContent::new(format!("/{command_name}")));
-
-            this.update_in(cx, |this, window, cx| {
-                // Queue the remainder first, then start the command turn; the
-                // queue auto-processes when the command turn stops.
-                if !content.is_empty() {
-                    this.add_to_queue(content, tracked_buffers, window, cx);
+                // Strip the leading `/command` from the first text block; whatever
+                // remains (including any later mention blocks) becomes the queued
+                // follow-up message.
+                if let Some(acp_v2::ContentBlock::Text(text_content)) = content.first_mut() {
+                    text_content.text = strip_leading_command(&text_content.text, &command_name);
                 }
-                this.send_content(
-                    Task::ready(Ok(Some((vec![command_block], Vec::new())))),
-                    true,
-                    window,
-                    cx,
-                );
-            })?;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+                if matches!(
+                    content.first(),
+                    Some(acp_v2::ContentBlock::Text(text)) if text.text.trim().is_empty()
+                ) {
+                    content.remove(0);
+                }
+
+                let command_block = acp_v2::ContentBlock::Text(acp_v2::TextContent::new(format!(
+                    "/{command_name}"
+                )));
+
+                this.update_in(cx, |this, window, cx| {
+                    // Queue the remainder first, then start the command turn; the
+                    // queue auto-processes when the command turn stops.
+                    if !content.is_empty() {
+                        this.add_to_queue(content, tracked_buffers, window, cx);
+                    }
+                    this.send_content(
+                        Task::ready(Ok(Some((vec![command_block], Vec::new())))),
+                        true,
+                        window,
+                        cx,
+                    );
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     pub fn send_impl(
@@ -2354,7 +2431,7 @@ impl ThreadView {
                 .ok();
         }
 
-        let contents_task = cx.spawn_in(window, async move |_this, cx| {
+        let contents_task = self.ui_host.spawn(cx, async move |_this, cx| {
             let (contents, tracked_buffers) = contents.await?;
 
             if contents.is_empty() {
@@ -2379,7 +2456,7 @@ impl ThreadView {
             anyhow::Result<Option<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>>,
         >,
         is_native_command: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session_id = self.thread.read(cx).session_id().clone();
@@ -2401,7 +2478,7 @@ impl ThreadView {
 
         let side = crate::agent_sidebar_side(cx);
 
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let task = self.ui_host.spawn(cx, async move |this, cx| {
             let Some((contents, tracked_buffers)) = contents_task.await? else {
                 return Ok(());
             };
@@ -2572,7 +2649,7 @@ impl ThreadView {
     fn stop_current_and_send_new_message(
         &mut self,
         message_editor: Entity<MessageEditor>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let thread = self.thread.clone();
@@ -2580,19 +2657,20 @@ impl ThreadView {
 
         let cancelled = thread.update(cx, |thread, cx| thread.cancel(cx));
 
-        cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = cancelled.await {
-                this.update(cx, |this, cx| this.handle_thread_error(error, cx))
-                    .log_err();
-                return;
-            }
+        self.ui_host
+            .spawn(cx, async move |this, cx| {
+                if let Err(error) = cancelled.await {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))
+                        .log_err();
+                    return;
+                }
 
-            this.update_in(cx, |this, window, cx| {
-                this.send_impl(message_editor, window, cx);
+                this.update_in(cx, |this, window, cx| {
+                    this.send_impl(message_editor, window, cx);
+                })
+                .log_err();
             })
-            .log_err();
-        })
-        .detach();
+            .detach();
     }
 
     pub(crate) fn handle_thread_error(
@@ -2796,7 +2874,7 @@ impl ThreadView {
         &mut self,
         entry_ix: usize,
         message_editor: Entity<MessageEditor>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_loading_contents || !self.can_edit_user_message(entry_ix, cx) {
@@ -2815,7 +2893,7 @@ impl ThreadView {
             return;
         };
 
-        cx.spawn_in(window, async move |this, cx| {
+        self.ui_host.spawn(cx, async move |this, cx| {
             // Check if there are any edits from prompts before the one being regenerated.
             //
             // If there are, we keep/accept them since we're not regenerating the prompt that created them.
@@ -2885,23 +2963,24 @@ impl ThreadView {
 
         let contents = self.resolve_message_contents(&message_editor, cx);
 
-        cx.spawn_in(window, async move |this, cx| {
-            let (content, tracked_buffers) = contents.await?;
+        self.ui_host
+            .spawn(cx, async move |this, cx| {
+                let (content, tracked_buffers) = contents.await?;
 
-            if content.is_empty() {
-                return Ok::<(), anyhow::Error>(());
-            }
+                if content.is_empty() {
+                    return Ok::<(), anyhow::Error>(());
+                }
 
-            this.update_in(cx, |this, window, cx| {
-                this.add_to_queue(content, tracked_buffers, window, cx);
-                message_editor.update(cx, |message_editor, cx| {
-                    message_editor.clear(window, cx);
-                });
-                cx.notify();
-            })?;
-            Ok(())
-        })
-        .detach_and_log_err(cx);
+                this.update_in(cx, |this, window, cx| {
+                    this.add_to_queue(content, tracked_buffers, window, cx);
+                    message_editor.update(cx, |message_editor, cx| {
+                        message_editor.clear(window, cx);
+                    });
+                    cx.notify();
+                })?;
+                Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     pub fn add_to_queue(
@@ -2916,7 +2995,7 @@ impl ThreadView {
         let id = self.message_queue.next_id();
 
         let editor = cx.new(|cx| {
-            let mut editor = MessageEditor::new(
+            let mut editor = MessageEditor::new_with_host(
                 self.workspace.clone(),
                 self.project.clone(),
                 None,
@@ -2927,6 +3006,7 @@ impl ThreadView {
                     min_lines: 1,
                     max_lines: Some(10),
                 },
+                self.ui_host.clone(),
                 window,
                 cx,
             );
@@ -2935,10 +3015,14 @@ impl ThreadView {
             editor
         });
 
-        let subscription =
-            cx.subscribe_in(&editor, window, move |this, _editor, event, window, cx| {
+        let subscription = self.ui_host.subscribe_in(
+            cx,
+            &editor,
+            window,
+            move |this, _editor, event, window, cx| {
                 this.handle_queue_editor_event(id, event, window, cx);
-            });
+            },
+        );
 
         self.message_queue.enqueue(QueueEntry {
             id,
@@ -3150,7 +3234,7 @@ impl ThreadView {
         let workspace = self.workspace.clone();
 
         let should_be_following = self.should_be_following;
-        let contents_task = cx.spawn_in(window, async move |this, cx| {
+        let contents_task = self.ui_host.spawn(cx, async move |this, cx| {
             if let Err(error) = cancelled.await {
                 this.update(cx, |this, cx| {
                     this.message_queue.restore_after_failed_send(entry);
@@ -3861,6 +3945,15 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let buffer_for_editor = buffer.clone();
+        if self
+            .ui_host
+            .defer_to_editor(window, cx, move |this, window, cx| {
+                this.open_edited_buffer(&buffer_for_editor, window, cx);
+            })
+        {
+            return;
+        }
         let thread = &self.thread;
 
         let Some(diff) =
@@ -3896,6 +3989,14 @@ impl ThreadView {
     }
 
     fn toggle_following(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .ui_host
+            .defer_to_editor(window, cx, |this, window, cx| {
+                this.toggle_following(window, cx)
+            })
+        {
+            return;
+        }
         let following = self.is_following(cx);
 
         self.should_be_following = !following;
@@ -8455,7 +8556,8 @@ impl ThreadView {
                     cx,
                 )
             });
-            self._subscriptions.push(cx.subscribe_in(
+            self._subscriptions.push(self.ui_host.subscribe_in(
+                cx,
                 &search_bar,
                 window,
                 |this, _bar, event, window, cx| {
@@ -14185,6 +14287,21 @@ pub(crate) fn open_link(
     let Some(workspace) = workspace.upgrade() else {
         return;
     };
+    if let Some(target) = workspace
+        .read(cx)
+        .window_handle(cx)
+        .filter(|target| *target != window.window_handle())
+    {
+        cx.defer(move |cx| {
+            target
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    open_link(url, &workspace.downgrade(), window, cx);
+                })
+                .log_err();
+        });
+        return;
+    }
 
     let path_style = workspace.read(cx).path_style(cx);
     let path_url = url

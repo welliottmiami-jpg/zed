@@ -553,6 +553,8 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
         let focus_handle = cx.focus_handle();
         let max_tabs = if use_max_tabs {
             WorkspaceSettings::get_global(cx).max_tabs
@@ -1234,6 +1236,7 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.set_entity_window(item.item_id(), Some(window.window_handle()));
         let item_already_exists = self
             .items
             .iter()

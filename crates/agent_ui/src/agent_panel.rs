@@ -249,6 +249,27 @@ fn project_agents_md_path(
 }
 
 fn open_global_rules(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if let Some(target) = workspace
+        .window_handle(cx)
+        .filter(|target| *target != window.window_handle())
+    {
+        let workspace = workspace.weak_handle();
+        cx.defer(move |cx| {
+            target
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    if let Some(workspace) = workspace.upgrade() {
+                        Workspace::activate_in_window(&workspace, window, cx);
+                    }
+                    workspace
+                        .update(cx, |workspace, cx| open_global_rules(workspace, window, cx))
+                        .log_err();
+                })
+                .log_err();
+        });
+        return;
+    }
+
     workspace
         .open_abs_path(
             paths::agents_file().clone(),
@@ -263,6 +284,29 @@ fn open_global_rules(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
 }
 
 fn open_project_rules(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if let Some(target) = workspace
+        .window_handle(cx)
+        .filter(|target| *target != window.window_handle())
+    {
+        let workspace = workspace.weak_handle();
+        cx.defer(move |cx| {
+            target
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    if let Some(workspace) = workspace.upgrade() {
+                        Workspace::activate_in_window(&workspace, window, cx);
+                    }
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            open_project_rules(workspace, window, cx)
+                        })
+                        .log_err();
+                })
+                .log_err();
+        });
+        return;
+    }
+
     if let Some(path) = project_agents_md_path(workspace.project(), false, cx) {
         workspace
             .open_abs_path(
@@ -363,6 +407,32 @@ pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
+                .register_action(|workspace, _: &crate::OpenAgentInNewWindow, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        window.defer(cx, move |window, cx| {
+                            if let Err(error) = crate::AgentWindow::open(panel.clone(), window, cx)
+                            {
+                                let workspace = panel.read(cx).workspace.clone();
+                                workspace
+                                    .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                                    .log_err();
+                            }
+                        });
+                    }
+                })
+                .register_action(|workspace, _: &crate::ReturnAgentToDock, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx)
+                        && let Some(target) = panel.read(cx).ui_host.detached_window()
+                    {
+                        window.defer(cx, move |_, cx| {
+                            target
+                                .update(cx, |root, window, cx| {
+                                    root.return_to_dock(window, cx);
+                                })
+                                .log_err();
+                        });
+                    }
+                })
                 .register_action(|workspace, _: &NewThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
@@ -656,13 +726,15 @@ pub fn init(cx: &mut App) {
                             workspace.toggle_panel_focus::<AgentPanel>(window, cx);
                         }
 
-                        agent_panel.update(cx, |panel, cx| {
+                        let host = agent_panel.read(cx).ui_host.clone();
+                        host.defer(agent_panel.downgrade(), cx, move |panel, window, cx| {
                             panel.last_context_source = Some(source);
                             if let Some(conversation_view) = panel.active_conversation_view() {
                                 conversation_view.update(cx, |conversation_view, cx| {
                                     if conversation_view.active_thread().is_some() {
-                                        cx.defer_in(
-                                            window,
+                                        conversation_view.ui_host().clone().defer(
+                                            cx.weak_entity(),
+                                            cx,
                                             move |conversation_view, window, cx| {
                                                 conversation_view
                                                     .insert_selection(selection, window, cx);
@@ -675,35 +747,38 @@ pub fn init(cx: &mut App) {
                                 return;
                             }
 
-                            cx.defer_in(window, move |panel, window, cx| {
-                                if let Some(terminal_id) = panel.active_terminal_id()
-                                    && let Some(agent_terminal) = panel.terminals.get(&terminal_id)
-                                {
-                                    // Resolve mentions against the cwd: live cwd, else spawn dir.
-                                    let working_directory = agent_terminal
-                                        .view
-                                        .read(cx)
-                                        .terminal()
-                                        .read(cx)
-                                        .working_directory()
-                                        .or_else(|| agent_terminal.working_directory.clone());
-                                    let text = format_selection_for_terminal(
-                                        &selection,
-                                        &panel.project,
-                                        working_directory.as_deref(),
-                                        cx,
-                                    );
-                                    if !text.is_empty() {
-                                        let view = agent_terminal.view.clone();
-                                        view.update(cx, |view, cx| {
-                                            view.terminal().update(cx, |terminal, _| {
-                                                terminal.paste(&text);
+                            panel
+                                .ui_host
+                                .defer(cx.weak_entity(), cx, move |panel, window, cx| {
+                                    if let Some(terminal_id) = panel.active_terminal_id()
+                                        && let Some(agent_terminal) =
+                                            panel.terminals.get(&terminal_id)
+                                    {
+                                        // Resolve mentions against the cwd: live cwd, else spawn dir.
+                                        let working_directory = agent_terminal
+                                            .view
+                                            .read(cx)
+                                            .terminal()
+                                            .read(cx)
+                                            .working_directory()
+                                            .or_else(|| agent_terminal.working_directory.clone());
+                                        let text = format_selection_for_terminal(
+                                            &selection,
+                                            &panel.project,
+                                            working_directory.as_deref(),
+                                            cx,
+                                        );
+                                        if !text.is_empty() {
+                                            let view = agent_terminal.view.clone();
+                                            view.update(cx, |view, cx| {
+                                                view.terminal().update(cx, |terminal, _| {
+                                                    terminal.paste(&text);
+                                                });
+                                                window.focus(&view.focus_handle(cx), cx);
                                             });
-                                            window.focus(&view.focus_handle(cx), cx);
-                                        });
+                                        }
                                     }
-                                }
-                            });
+                                });
                         });
                     },
                 )
@@ -1114,6 +1189,8 @@ impl BaseView {
 }
 
 pub struct AgentPanel {
+    ui_host: crate::AgentUiHost,
+    window_delegate: Option<Rc<dyn crate::AgentWindowDelegate>>,
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
     workspace_id: Option<WorkspaceId>,
@@ -1157,6 +1234,71 @@ pub struct AgentPanel {
 }
 
 impl AgentPanel {
+    pub fn ui_host(&self) -> &crate::AgentUiHost {
+        &self.ui_host
+    }
+
+    pub fn set_window_delegate(&mut self, delegate: Rc<dyn crate::AgentWindowDelegate>) {
+        self.window_delegate = Some(delegate);
+    }
+
+    pub(crate) fn window_delegate(&self) -> Option<Rc<dyn crate::AgentWindowDelegate>> {
+        self.window_delegate.clone()
+    }
+
+    pub(crate) fn prepare_for_window_transfer(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_panel_menu_handle.hide(cx);
+        self.new_thread_menu_handle.hide(cx);
+        self._active_thread_focus_subscription = None;
+        if self.zoomed {
+            self.zoomed = false;
+            cx.emit(PanelEvent::ZoomOut);
+        }
+        self.dismiss_all_notifications(cx);
+    }
+
+    pub(crate) fn did_transfer_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        for terminal in self.terminals.values() {
+            terminal
+                .view
+                .update(cx, |view, cx| view.rebind_window(window, cx));
+            if let Some(editor) = &terminal.title_editor {
+                editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+            }
+            if let Some(search) = &terminal.search_bar {
+                search.update(cx, |search, cx| search.rebind_window(window, cx));
+            }
+        }
+
+        self.is_active = true;
+        for conversation in self.conversation_views() {
+            conversation.update(cx, |conversation, cx| {
+                conversation.rebind_window(window, cx)
+            });
+        }
+        self.refresh_base_view_subscriptions(window, cx);
+        self.ensure_thread_initialized(window, cx);
+        cx.notify();
+    }
+
+    fn defer_to_host(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        callback: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        if self.ui_host.window(cx) == window.window_handle() {
+            return false;
+        }
+        self.ui_host.defer(cx.weak_entity(), cx, callback);
+        true
+    }
     fn serialize(&mut self, cx: &mut App) {
         let Some(workspace_id) = self.workspace_id else {
             return;
@@ -1459,7 +1601,11 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+
+        let ui_host = crate::AgentUiHost::new(workspace, window);
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
@@ -1536,6 +1682,8 @@ impl AgentPanel {
         .detach();
 
         let panel = Self {
+            ui_host,
+            window_delegate: None,
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
@@ -1668,6 +1816,21 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let session_id_for_host = session_id.clone();
+        let work_dirs_for_host = work_dirs.clone();
+        let title_for_host = title.clone();
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.open_thread(
+                session_id_for_host,
+                work_dirs_for_host,
+                title_for_host,
+                window,
+                cx,
+            )
+        }) {
+            return;
+        }
+
         // Share links / clipboard imports enter with only a session id. If
         // this machine already has a metadata row for the session, route
         // through the normal thread-id path.
@@ -1725,6 +1888,12 @@ impl AgentPanel {
 
     pub fn is_visible(workspace: &Entity<Workspace>, cx: &App) -> bool {
         let workspace_read = workspace.read(cx);
+        if workspace_read
+            .panel::<AgentPanel>(cx)
+            .is_some_and(|panel| panel.read(cx).ui_host.detached_window().is_some())
+        {
+            return true;
+        }
 
         workspace_read
             .panel::<AgentPanel>(cx)
@@ -1742,6 +1911,12 @@ impl AgentPanel {
 
     /// Clear the active view, retaining any running thread in the background.
     pub fn clear_base_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.clear_base_view(window, cx)
+        }) {
+            return;
+        }
+
         let old_view = std::mem::replace(&mut self.base_view, BaseView::Uninitialized);
         self.retain_running_thread(old_view, cx);
         self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
@@ -1778,6 +1953,14 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let focus_for_host = focus;
+        let source_for_host = source;
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.activate_new_thread(focus_for_host, source_for_host, window, cx)
+        }) {
+            return;
+        }
+
         if !self.has_open_project(cx) {
             return;
         }
@@ -1954,6 +2137,13 @@ impl AgentPanel {
     /// right away, if the panel is already showing the empty new-thread
     /// draft).
     pub fn select_agent(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+        let agent_for_host = agent.clone();
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.select_agent(agent_for_host, window, cx)
+        }) {
+            return;
+        }
+
         if self.project.read(cx).is_via_collab() && !agent.is_native() {
             return;
         }
@@ -2047,7 +2237,7 @@ impl AgentPanel {
         focus: bool,
         run_init_command: bool,
         source: AgentThreadSource,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The spawn is async, so the panel keeps its current base view until
@@ -2062,50 +2252,57 @@ impl AgentPanel {
         let workspace_id = self.workspace_id;
         let project = self.project.downgrade();
 
-        cx.spawn_in(window, async move |this, cx| {
-            let terminal = match terminal_task.await {
-                Ok(terminal) => terminal,
-                Err(error) => {
-                    log::error!("failed to spawn agent panel terminal: {error:#}");
-                    workspace
-                        .update(cx, |workspace, cx| workspace.show_error(error, cx))
+        self.ui_host
+            .spawn(cx, async move |this, cx| {
+                let terminal = match terminal_task.await {
+                    Ok(terminal) => terminal,
+                    Err(error) => {
+                        log::error!("failed to spawn agent panel terminal: {error:#}");
+                        workspace
+                            .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                            .log_err();
+                        this.update(cx, |this, cx| {
+                            if this.pending_terminal_spawn == Some(terminal_id) {
+                                this.pending_terminal_spawn = None;
+                                cx.notify();
+                            }
+                        })
                         .log_err();
-                    this.update(cx, |this, cx| {
-                        if this.pending_terminal_spawn == Some(terminal_id) {
-                            this.pending_terminal_spawn = None;
-                            cx.notify();
-                        }
-                    })
-                    .log_err();
-                    return anyhow::Ok(());
-                }
-            };
-            this.update_in(cx, |this, window, cx| {
-                let terminal_for_init_command = terminal.clone();
-                let terminal_view = cx.new(|cx| {
-                    let mut view =
-                        TerminalView::new(terminal, workspace, workspace_id, project, window, cx);
-                    view.set_show_workspace_actions(false, cx);
-                    view
-                });
-                this.insert_terminal(
-                    terminal_id,
-                    terminal_view,
-                    terminal_working_directory,
-                    custom_title,
-                    initial_title,
-                    created_at,
-                    select,
-                    focus,
-                    source,
-                    window,
-                    cx,
-                );
-                Self::write_terminal_init_command(&terminal_for_init_command, init_command, cx);
-            })?;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+                        return anyhow::Ok(());
+                    }
+                };
+                this.update_in(cx, |this, window, cx| {
+                    let terminal_for_init_command = terminal.clone();
+                    let terminal_view = cx.new(|cx| {
+                        let mut view = TerminalView::new(
+                            terminal,
+                            workspace,
+                            workspace_id,
+                            project,
+                            window,
+                            cx,
+                        );
+                        view.set_show_workspace_actions(false, cx);
+                        view
+                    });
+                    this.insert_terminal(
+                        terminal_id,
+                        terminal_view,
+                        terminal_working_directory,
+                        custom_title,
+                        initial_title,
+                        created_at,
+                        select,
+                        focus,
+                        source,
+                        window,
+                        cx,
+                    );
+                    Self::write_terminal_init_command(&terminal_for_init_command, init_command, cx);
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     fn create_terminal_shell(
@@ -2223,7 +2420,8 @@ impl AgentPanel {
         );
         // Listen on the underlying `Terminal` entity for shell-driven metadata
         // changes and bell.
-        let terminal_subscription = cx.subscribe_in(
+        let terminal_subscription = self.ui_host.subscribe_in(
+            cx,
             &terminal_entity,
             window,
             move |this, _terminal, event: &TerminalEvent, window, cx| match event {
@@ -2286,6 +2484,14 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let terminal_id_for_host = terminal_id;
+        let focus_for_host = focus;
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.activate_terminal(terminal_id_for_host, focus_for_host, window, cx)
+        }) {
+            return;
+        }
+
         let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
             return;
         };
@@ -2445,6 +2651,17 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut metadata_for_host = metadata.clone();
+        if metadata_for_host.working_directory.is_none() {
+            metadata_for_host.working_directory =
+                self.terminal_restore_working_directory(&metadata, workspace, cx);
+        }
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.restore_terminal(metadata_for_host, focus, source, None, window, cx);
+        }) {
+            return;
+        }
+
         if self.has_terminal(metadata.terminal_id) {
             self.activate_terminal(metadata.terminal_id, focus, window, cx);
             return;
@@ -2531,7 +2748,8 @@ impl AgentPanel {
             editor.set_text(title, window, cx);
             editor
         });
-        let title_editor_subscription = cx.subscribe_in(
+        let title_editor_subscription = self.ui_host.subscribe_in(
+            cx,
             &title_editor,
             window,
             move |this, title_editor, event: &editor::EditorEvent, window, cx| {
@@ -2733,10 +2951,11 @@ impl AgentPanel {
             return;
         };
 
-        let event_subscription = cx.subscribe_in(&pop_up, window, {
-            move |this, _, event: &AgentNotificationEvent, window, cx| match event {
+        let event_subscription = self.ui_host.subscribe_in(cx, &pop_up, window, {
+            move |this, _, event: &AgentNotificationEvent, _window, cx| match event {
                 AgentNotificationEvent::Accepted => {
-                    let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() else {
+                    let Some(handle) = this.ui_host.editor_window(cx).downcast::<MultiWorkspace>()
+                    else {
                         log::error!("root view should be a MultiWorkspace");
                         return;
                     };
@@ -2785,14 +3004,20 @@ impl AgentPanel {
         let multi_workspace_subscription = {
             let pop_up_weak = pop_up_weak.clone();
             window.root::<MultiWorkspace>().flatten().map(|mw| {
-                cx.observe_in(&mw, window, move |this, _, window, cx| {
-                    this.dismiss_terminal_pop_up_if_visible(terminal_id, &pop_up_weak, window, cx);
-                })
+                self.ui_host
+                    .observe_in(cx, &mw, window, move |this, _, window, cx| {
+                        this.dismiss_terminal_pop_up_if_visible(
+                            terminal_id,
+                            &pop_up_weak,
+                            window,
+                            cx,
+                        );
+                    })
             })
         };
 
         let this_panel = cx.entity();
-        let agent_panel_subscription = cx.subscribe_in(&this_panel, window, {
+        let agent_panel_subscription = self.ui_host.subscribe_in(cx, &this_panel, window, {
             move |this, _, event: &AgentPanelEvent, window, cx| match event {
                 AgentPanelEvent::ActiveViewChanged | AgentPanelEvent::ActiveViewFocused => {
                     this.dismiss_terminal_pop_up_if_visible(terminal_id, &pop_up_weak, window, cx);
@@ -2978,6 +3203,14 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let focus_for_host = focus;
+        let source_for_host = source;
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.activate_draft(focus_for_host, source_for_host, window, cx)
+        }) {
+            return;
+        }
+
         if !self.has_open_project(cx) {
             return;
         }
@@ -3276,6 +3509,14 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let id_for_host = id;
+        let focus_for_host = focus;
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.activate_retained_thread(id_for_host, focus_for_host, window, cx)
+        }) {
+            return;
+        }
+
         let conversation_view = if let Some(view) = self.remove_retained_thread(&id) {
             self.try_make_empty_draft_ephemeral(view.clone(), cx);
             view
@@ -3309,6 +3550,13 @@ impl AgentPanel {
     /// the panel and deletes its metadata row. Used by the sidebar when
     /// the user dismisses a parked draft.
     pub fn remove_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let id_for_host = id;
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.remove_thread(id_for_host, window, cx)
+        }) {
+            return;
+        }
+
         self.remove_thread_internal(id, true, window, cx);
     }
 
@@ -3490,7 +3738,7 @@ impl AgentPanel {
     fn new_native_agent_thread_from_summary(
         &mut self,
         action: &NewNativeAgentThreadFromSummary,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let session_id = action.from_session_id.clone();
@@ -3500,23 +3748,24 @@ impl AgentPanel {
             return;
         };
 
-        cx.spawn_in(window, async move |this, cx| {
-            this.update_in(cx, |this, window, cx| {
-                this.external_thread(
-                    Some(Agent::NativeAgent),
-                    None,
-                    None,
-                    None,
-                    Some(content),
-                    true,
-                    AgentThreadSource::AgentPanel,
-                    window,
-                    cx,
-                );
-                anyhow::Ok(())
+        self.ui_host
+            .spawn(cx, async move |this, cx| {
+                this.update_in(cx, |this, window, cx| {
+                    this.external_thread(
+                        Some(Agent::NativeAgent),
+                        None,
+                        None,
+                        None,
+                        Some(content),
+                        true,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                    anyhow::Ok(())
+                })
             })
-        })
-        .detach_and_log_err(cx);
+            .detach_and_log_err(cx);
     }
 
     fn initial_content_for_thread_summary(
@@ -3730,6 +3979,10 @@ impl AgentPanel {
     }
 
     pub fn toggle_zoom(&mut self, _: &ToggleZoom, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui_host.detached_window().is_some() {
+            window.zoom_window();
+            return;
+        }
         if self.zoomed {
             cx.emit(PanelEvent::ZoomOut);
         } else {
@@ -3789,7 +4042,7 @@ impl AgentPanel {
         true
     }
 
-    fn copy_thread_to_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn copy_thread_to_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.active_native_agent_thread(cx) else {
             Self::show_deferred_toast(&self.workspace, "No active native thread to copy", cx);
             return;
@@ -3798,32 +4051,36 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let load_task = thread.read(cx).to_db(cx);
 
-        cx.spawn_in(window, async move |_this, cx| {
-            let db_thread = load_task.await;
-            let shared_thread = SharedThread::from_db_thread(&db_thread);
-            let thread_data = shared_thread.to_bytes()?;
-            let encoded = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, &thread_data);
+        self.ui_host
+            .spawn(cx, async move |_this, cx| {
+                let db_thread = load_task.await;
+                let shared_thread = SharedThread::from_db_thread(&db_thread);
+                let thread_data = shared_thread.to_bytes()?;
+                let encoded =
+                    base64::Engine::encode(&base64::prelude::BASE64_STANDARD, &thread_data);
 
-            cx.update(|_window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(encoded));
-                if let Some(workspace) = workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        struct ThreadCopiedToast;
-                        workspace.show_toast(
-                            workspace::Toast::new(
-                                workspace::notifications::NotificationId::unique::<ThreadCopiedToast>(),
-                                "Thread copied to clipboard (base64 encoded)",
-                            )
-                            .autohide(),
-                            cx,
-                        );
-                    });
-                }
-            })?;
+                cx.update(|_window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(encoded));
+                    if let Some(workspace) = workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            struct ThreadCopiedToast;
+                            workspace.show_toast(
+                                workspace::Toast::new(
+                                    workspace::notifications::NotificationId::unique::<
+                                        ThreadCopiedToast,
+                                    >(),
+                                    "Thread copied to clipboard (base64 encoded)",
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        });
+                    }
+                })?;
 
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     fn show_deferred_toast(
@@ -3849,7 +4106,7 @@ impl AgentPanel {
         });
     }
 
-    fn load_thread_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_thread_from_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_open_project(cx) {
             Self::show_deferred_toast(&self.workspace, "Open a project to load a thread", cx);
             return;
@@ -3896,36 +4153,39 @@ impl AgentPanel {
         let title = db_thread.title.clone();
         let workspace = self.workspace.clone();
 
-        cx.spawn_in(window, async move |this, cx| {
-            thread_store
-                .update(&mut cx.clone(), |store, cx| {
-                    store.save_thread(session_id.clone(), db_thread, Default::default(), cx)
-                })
-                .await?;
+        self.ui_host
+            .spawn(cx, async move |this, cx| {
+                thread_store
+                    .update(&mut cx.clone(), |store, cx| {
+                        store.save_thread(session_id.clone(), db_thread, Default::default(), cx)
+                    })
+                    .await?;
 
-            this.update_in(cx, |this, window, cx| {
-                this.open_thread(session_id, None, Some(title), window, cx);
-            })?;
+                this.update_in(cx, |this, window, cx| {
+                    this.open_thread(session_id, None, Some(title), window, cx);
+                })?;
 
-            this.update_in(cx, |_, _window, cx| {
-                if let Some(workspace) = workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        struct ThreadLoadedToast;
-                        workspace.show_toast(
-                            workspace::Toast::new(
-                                workspace::notifications::NotificationId::unique::<ThreadLoadedToast>(),
-                                "Thread loaded from clipboard",
-                            )
-                            .autohide(),
-                            cx,
-                        );
-                    });
-                }
-            })?;
+                this.update_in(cx, |_, _window, cx| {
+                    if let Some(workspace) = workspace.upgrade() {
+                        workspace.update(cx, |workspace, cx| {
+                            struct ThreadLoadedToast;
+                            workspace.show_toast(
+                                workspace::Toast::new(
+                                    workspace::notifications::NotificationId::unique::<
+                                        ThreadLoadedToast,
+                                    >(),
+                                    "Thread loaded from clipboard",
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        });
+                    }
+                })?;
 
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     fn show_thread_metadata(
@@ -3987,6 +4247,17 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let title_for_editor = title.clone();
+        let text_for_editor = text.clone();
+        if self
+            .ui_host
+            .defer_to_editor(window, cx, move |this, window, cx| {
+                this.open_json_buffer(title_for_editor, text_for_editor, window, cx);
+            })
+        {
+            return;
+        }
+
         let json_language = self.language_registry.language_for_name("JSON");
         let project = self.project.clone();
         let workspace = self.workspace.clone();
@@ -4377,14 +4648,17 @@ impl AgentPanel {
                     }));
                 let cv = conversation_view.clone();
                 self.observe_active_draft_for_empty_editor(&cv, cx);
-                Some(cx.observe_in(&cv, window, |this, server_view, window, cx| {
-                    this._thread_view_subscription =
-                        Self::subscribe_to_active_thread_view(&server_view, window, cx);
-                    this.observe_active_draft_for_empty_editor(&server_view, cx);
-                    cx.emit(AgentPanelEvent::ActiveViewChanged);
-                    this.serialize(cx);
-                    cx.notify();
-                }))
+                Some(
+                    self.ui_host
+                        .observe_in(cx, &cv, window, |this, server_view, window, cx| {
+                            this._thread_view_subscription =
+                                Self::subscribe_to_active_thread_view(&server_view, window, cx);
+                            this.observe_active_draft_for_empty_editor(&server_view, cx);
+                            cx.emit(AgentPanelEvent::ActiveViewChanged);
+                            this.serialize(cx);
+                            cx.notify();
+                        }),
+                )
             }
             BaseView::Terminal { terminal_id } => {
                 self._thread_view_subscription = None;
@@ -4439,7 +4713,8 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) -> Option<Subscription> {
         server_view.read(cx).root_thread_view().map(|tv| {
-            cx.subscribe_in(
+            server_view.read(cx).ui_host().clone().subscribe_in(
+                cx,
                 &tv,
                 window,
                 |this, _view, event: &AcpThreadViewEvent, _window, cx| match event {
@@ -4505,6 +4780,27 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let agent_for_host = agent.clone();
+        let thread_id_for_host = thread_id;
+        let work_dirs_for_host = work_dirs.clone();
+        let title_for_host = title.clone();
+        let focus_for_host = focus;
+        let source_for_host = source;
+        if self.defer_to_host(window, cx, move |this, window, cx| {
+            this.load_agent_thread(
+                agent_for_host,
+                thread_id_for_host,
+                work_dirs_for_host,
+                title_for_host,
+                focus_for_host,
+                source_for_host,
+                window,
+                cx,
+            )
+        }) {
+            return;
+        }
+
         if let Some(store) = ThreadMetadataStore::try_global(cx) {
             store.update(cx, |store, cx| {
                 store.unarchive(thread_id, cx);
@@ -4672,7 +4968,7 @@ impl AgentPanel {
         let connection_store = self.connection_store.clone();
 
         let conversation_view = cx.new(|cx| {
-            crate::ConversationView::new(
+            crate::ConversationView::new_with_host(
                 server,
                 connection_store,
                 agent,
@@ -4685,29 +4981,32 @@ impl AgentPanel {
                 project,
                 thread_store,
                 source,
+                self.ui_host.clone(),
                 window,
                 cx,
             )
         });
 
-        cx.observe_in(
-            &conversation_view,
-            window,
-            |this, server_view, window, cx| {
-                let is_active = this
-                    .active_conversation_view()
-                    .is_some_and(|active| active.entity_id() == server_view.entity_id());
-                if is_active {
-                    cx.emit(AgentPanelEvent::ActiveViewChanged);
-                    this.serialize(cx);
-                } else {
-                    cx.emit(AgentPanelEvent::EntryChanged);
-                }
-                this.ensure_sibling_host_installed(&server_view, window, cx);
-                cx.notify();
-            },
-        )
-        .detach();
+        self.ui_host
+            .observe_in(
+                cx,
+                &conversation_view,
+                window,
+                |this, server_view, window, cx| {
+                    let is_active = this
+                        .active_conversation_view()
+                        .is_some_and(|active| active.entity_id() == server_view.entity_id());
+                    if is_active {
+                        cx.emit(AgentPanelEvent::ActiveViewChanged);
+                        this.serialize(cx);
+                    } else {
+                        cx.emit(AgentPanelEvent::EntryChanged);
+                    }
+                    this.ensure_sibling_host_installed(&server_view, window, cx);
+                    cx.notify();
+                },
+            )
+            .detach();
 
         // Try installing the host eagerly as well, in case the connection is
         // already established by the time the observe fires.
@@ -4740,7 +5039,7 @@ impl AgentPanel {
     fn ensure_sibling_host_installed(
         &self,
         conversation_view: &Entity<ConversationView>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !cx.has_flag::<CreateThreadToolFeatureFlag>() {
@@ -4749,10 +5048,8 @@ impl AgentPanel {
         let Some(native_connection) = conversation_view.read(cx).as_native_connection(cx) else {
             return;
         };
-        let host = Rc::new(AgentPanelSiblingHost::new(
-            cx.weak_entity(),
-            window.window_handle(),
-        )) as Rc<dyn agent::SiblingThreadHost>;
+        let host = Rc::new(AgentPanelSiblingHost::new(cx.weak_entity()))
+            as Rc<dyn agent::SiblingThreadHost>;
         native_connection.0.update(cx, |native_agent, _cx| {
             native_agent.set_sibling_thread_host(host);
         });
@@ -4825,12 +5122,11 @@ fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedMod
 /// thread is created.
 pub(crate) struct AgentPanelSiblingHost {
     panel: WeakEntity<AgentPanel>,
-    window: gpui::AnyWindowHandle,
 }
 
 impl AgentPanelSiblingHost {
-    pub(crate) fn new(panel: WeakEntity<AgentPanel>, window: gpui::AnyWindowHandle) -> Self {
-        Self { panel, window }
+    pub(crate) fn new(panel: WeakEntity<AgentPanel>) -> Self {
+        Self { panel }
     }
 }
 
@@ -4841,7 +5137,6 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
         cx: &mut gpui::AsyncApp,
     ) -> Task<Result<agent::SiblingThreadInfo>> {
         let panel = self.panel.clone();
-        let window = self.window;
         cx.spawn(async move |cx| {
             let agent_choice = match request.agent_id.as_deref() {
                 None => None,
@@ -4916,7 +5211,9 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                     worktree_name: request.worktree_name.clone(),
                     branch_target,
                 };
-                let creation = window.update(cx, |_root, window, cx| {
+                let source_window =
+                    panel.read_with(cx, |panel, cx| panel.ui_host.editor_window(cx))?;
+                let creation = source_window.update(cx, |_root, window, cx| {
                     workspace.update(cx, |workspace, cx| {
                         git_ui_core::worktree_service::create_worktree_workspace(
                             workspace, &action, window, None, cx,
@@ -4951,12 +5248,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             } else {
                 panel.clone()
             };
-            // Both the source panel and any newly-opened worktree workspace
-            // live in the same OS window (the new workspace is a tab on the
-            // existing MultiWorkspace), so the original window handle is
-            // still the right context for the `create_thread_with_options`
-            // call regardless of which panel ends up the target.
-            let target_window = window;
+            let target_window = target_panel.read_with(cx, |panel, cx| panel.ui_host.window(cx))?;
 
             // We deliberately don't wait for the new thread's session to
             // become available here: there are currently no agent tools that
@@ -5037,6 +5329,32 @@ impl EventEmitter<PanelEvent> for AgentPanel {}
 impl EventEmitter<AgentPanelEvent> for AgentPanel {}
 
 impl Panel for AgentPanel {
+    fn presentation_window(&self, _cx: &App) -> Option<gpui::AnyWindowHandle> {
+        self.ui_host.detached_window().map(Into::into)
+    }
+
+    fn action_window(&self, action: &dyn Action, cx: &App) -> Option<gpui::AnyWindowHandle> {
+        let agent_action = [
+            NewThread::name_for_type(),
+            NewTerminalThread::name_for_type(),
+            NewExternalAgentThread::name_for_type(),
+            NewNativeAgentThreadFromSummary::name_for_type(),
+            ExpandMessageEditor::name_for_type(),
+            SelectAgent::name_for_type(),
+            ToggleOptionsMenu::name_for_type(),
+            ToggleNewThreadMenu::name_for_type(),
+            ResetAgentZoom::name_for_type(),
+            CopyThreadToClipboard::name_for_type(),
+            LoadThreadFromClipboard::name_for_type(),
+            FocusAgent::name_for_type(),
+            ToggleFocus::name_for_type(),
+            Toggle::name_for_type(),
+            crate::OpenAgentInNewWindow::name_for_type(),
+            crate::ReturnAgentToDock::name_for_type(),
+        ]
+        .contains(&action.name());
+        agent_action.then(|| self.ui_host.window(cx))
+    }
     fn persistent_name() -> &'static str {
         "AgentPanel"
     }
@@ -5110,6 +5428,9 @@ impl Panel for AgentPanel {
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui_host.detached_window().is_some() {
+            return;
+        }
         self.is_active = active;
         if active {
             self.ensure_thread_initialized(window, cx);
@@ -5686,6 +6007,7 @@ impl AgentPanel {
             .is_some();
 
         let workspace = self.workspace.clone();
+        let detached = self.ui_host.detached_window().is_some();
 
         PopoverMenu::new("agent-options-menu")
             .trigger_with_tooltip(
@@ -5706,6 +6028,15 @@ impl AgentPanel {
                 move |window, cx| {
                     Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
                         menu = menu.context(menu_action_context.clone());
+                        menu = if detached {
+                            menu.action("Return Agent to Dock", Box::new(crate::ReturnAgentToDock))
+                        } else {
+                            menu.action(
+                                "Open Agent in New Window",
+                                Box::new(crate::OpenAgentInNewWindow),
+                            )
+                        }
+                        .separator();
 
                         if has_thread_messages {
                             menu = menu.header("Current Thread");
@@ -6442,23 +6773,24 @@ impl AgentPanel {
             .iter()
             .map(|path| Workspace::project_path_for_path(self.project.clone(), path, false, cx))
             .collect::<Vec<_>>();
-        cx.spawn_in(window, async move |_this, cx| {
-            let mut paths = vec![];
-            let mut added_worktrees = vec![];
-            let opened_paths = futures::future::join_all(tasks).await;
-            for entry in opened_paths {
-                if let Some((worktree, project_path)) = entry.log_err() {
-                    added_worktrees.push(worktree);
-                    paths.push(project_path);
+        self.ui_host
+            .spawn(cx, async move |_this, cx| {
+                let mut paths = vec![];
+                let mut added_worktrees = vec![];
+                let opened_paths = futures::future::join_all(tasks).await;
+                for entry in opened_paths {
+                    if let Some((worktree, project_path)) = entry.log_err() {
+                        added_worktrees.push(worktree);
+                        paths.push(project_path);
+                    }
                 }
-            }
-            conversation_view
-                .update_in(cx, |conversation_view, window, cx| {
-                    conversation_view.insert_dragged_files(paths, added_worktrees, window, cx);
-                })
-                .log_err();
-        })
-        .detach();
+                conversation_view
+                    .update_in(cx, |conversation_view, window, cx| {
+                        conversation_view.insert_dragged_files(paths, added_worktrees, window, cx);
+                    })
+                    .log_err();
+            })
+            .detach();
     }
 
     fn paste_external_paths_into_active_terminal(

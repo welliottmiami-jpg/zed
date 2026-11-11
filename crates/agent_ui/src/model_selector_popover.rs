@@ -14,6 +14,13 @@ pub struct ModelSelectorPopover {
 }
 
 impl ModelSelectorPopover {
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        cx.set_entity_window(self.selector.entity_id(), Some(window.window_handle()));
+        self.menu_handle.hide(cx);
+    }
+
     pub(crate) fn new(
         selector: Rc<dyn AgentModelSelector>,
         menu_handle: PopoverMenuHandle<ModelSelector>,

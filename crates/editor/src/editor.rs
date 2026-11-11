@@ -1119,6 +1119,8 @@ pub struct Editor {
     next_inlay_id: usize,
     next_color_inlay_id: usize,
     _subscriptions: Vec<Subscription>,
+    window_subscriptions: Vec<Subscription>,
+    window_handle: gpui::AnyWindowHandle,
     pixel_position_of_newest_cursor: Option<gpui::Point<Pixels>>,
     gutter_dimensions: GutterDimensions,
     style: Option<EditorStyle>,
@@ -1822,6 +1824,40 @@ impl Render for GutterButtonTooltip {
 }
 
 impl Editor {
+    fn subscribe_to_window(
+        focus_handle: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.on_focus(focus_handle, window, Self::handle_focus),
+            cx.on_focus_in(focus_handle, window, Self::handle_focus_in),
+            cx.on_focus_out(focus_handle, window, Self::handle_focus_out),
+            cx.on_blur(focus_handle, window, Self::handle_blur),
+            cx.observe_pending_input(window, Self::observe_pending_input),
+        ]
+    }
+
+    /// Rebinds focus and IME observers when this view moves to another window.
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_handle == window.window_handle() {
+            return;
+        }
+        self.window_handle = window.window_handle();
+        self.last_position_map = None;
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        if !matches!(self.mode, EditorMode::Minimap { .. }) {
+            self.window_subscriptions = Self::subscribe_to_window(&self.focus_handle, window, cx);
+            if self.focus_handle.contains_focused(window, cx) {
+                self.handle_focus_in(window, cx);
+            }
+            if self.focus_handle.is_focused(window) {
+                self.handle_focus(window, cx);
+            }
+        }
+    }
+
     pub fn single_line(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let buffer = cx.new(|cx| Buffer::local("", cx));
         let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
@@ -2342,18 +2378,13 @@ impl Editor {
         } else {
             cx.focus_handle()
         };
-        if !is_minimap {
-            cx.on_focus(&focus_handle, window, Self::handle_focus)
-                .detach();
-            cx.on_focus_in(&focus_handle, window, Self::handle_focus_in)
-                .detach();
-            cx.on_focus_out(&focus_handle, window, Self::handle_focus_out)
-                .detach();
-            cx.on_blur(&focus_handle, window, Self::handle_blur)
-                .detach();
-            cx.observe_pending_input(window, Self::observe_pending_input)
-                .detach();
-        }
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        let window_subscriptions = if !is_minimap {
+            Self::subscribe_to_window(&focus_handle, window, cx)
+        } else {
+            Vec::new()
+        };
 
         let show_indent_guides =
             if matches!(mode, EditorMode::SingleLine | EditorMode::Minimap { .. }) {
@@ -2378,6 +2409,8 @@ impl Editor {
         }
 
         let mut editor = Self {
+            window_subscriptions,
+            window_handle: window.window_handle(),
             focus_handle,
             show_cursor_when_unfocused: false,
             last_focused_descendant: None,
@@ -12803,7 +12836,10 @@ impl Focusable for Editor {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_handle != window.window_handle() {
+            self.rebind_window(window, cx);
+        }
         EditorElement::new(&cx.entity(), self.create_style(cx))
     }
 }

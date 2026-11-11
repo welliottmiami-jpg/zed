@@ -963,6 +963,7 @@ pub struct App {
         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     pub(crate) tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
     pub(crate) current_window_by_entity: FxHashMap<EntityId, WindowId>,
+    explicit_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1057,6 +1058,7 @@ impl App {
                 tracked_entities: FxHashMap::default(),
                 window_invalidators_by_entity: FxHashMap::default(),
                 current_window_by_entity: FxHashMap::default(),
+                explicit_window_by_entity: FxHashMap::default(),
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
                 keystroke_observers: SingleSubscriberSet::new(),
@@ -2219,6 +2221,7 @@ impl App {
                 self.event_listeners.remove(&entity_id);
                 self.window_invalidators_by_entity.remove(&entity_id);
                 self.current_window_by_entity.remove(&entity_id);
+                self.explicit_window_by_entity.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
                 }
@@ -2327,7 +2330,7 @@ impl App {
         });
     }
 
-    /// Run `f` against the entity's *current* window — the most recently
+    /// Run `f` against the entity's explicitly bound window, or otherwise its current window — the most recently
     /// rendered window that referenced the entity, or its creation window if
     /// it has yet to be rendered. Returns `None` if the entity has no
     /// current window, or if that window has been closed, or if it is
@@ -2338,7 +2341,10 @@ impl App {
         entity_id: EntityId,
         f: impl FnOnce(&mut Window, &mut App) -> R,
     ) -> Option<R> {
-        let window_id = *self.current_window_by_entity.get(&entity_id)?;
+        let window_id = *self
+            .explicit_window_by_entity
+            .get(&entity_id)
+            .or_else(|| self.current_window_by_entity.get(&entity_id))?;
         self.update_window_id(window_id, |_, window, cx| f(window, cx))
             .ok()
     }
@@ -2347,6 +2353,17 @@ impl App {
         self.current_window_by_entity
             .entry(entity_id)
             .or_insert(window);
+    }
+
+    /// Overrides inferred window ownership for an entity shared across windows.
+    /// Passing `None` resumes inference. A binding retains neither the entity nor the window.
+    pub fn set_entity_window(&mut self, entity_id: EntityId, window: Option<AnyWindowHandle>) {
+        if let Some(window) = window {
+            self.explicit_window_by_entity
+                .insert(entity_id, window.window_id());
+        } else {
+            self.explicit_window_by_entity.remove(&entity_id);
+        }
     }
 
     #[inline(always)]

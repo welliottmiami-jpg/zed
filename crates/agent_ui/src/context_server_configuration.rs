@@ -30,14 +30,35 @@ pub(crate) fn init(language_registry: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, cx
         }
         extension::Event::ExtensionInstalled(manifest)
         | extension::Event::ConfigureExtensionRequested(manifest) => {
-            let Some(multi_workspace) = cx
-                .active_window()
+            if manifest.context_servers.is_empty() {
+                return;
+            }
+            let active_window = cx.active_window();
+            let companion_workspace = active_window
+                .and_then(|window| window.downcast::<crate::AgentWindow>())
+                .and_then(|window| {
+                    window
+                        .read_with(cx, |host, _| host.workspace().clone())
+                        .log_err()
+                })
+                .and_then(|workspace| workspace.upgrade());
+            let Some(multi_workspace) = active_window
                 .and_then(|window| window.downcast::<MultiWorkspace>())
+                .or_else(|| {
+                    companion_workspace
+                        .as_ref()
+                        .and_then(|workspace| workspace.read(cx).window_handle(cx))
+                        .and_then(|window| window.downcast::<MultiWorkspace>())
+                })
             else {
                 return;
             };
             multi_workspace
                 .update(cx, |multi_workspace, window, cx| {
+                    if let Some(workspace) = companion_workspace {
+                        multi_workspace.activate(workspace, None, window, cx);
+                        window.activate_window();
+                    }
                     show_configure_mcp_modal(
                         language_registry.clone(),
                         manifest,
@@ -74,9 +95,6 @@ fn show_configure_mcp_modal(
     cx: &mut Context<'_, MultiWorkspace>,
 ) {
     let ids = manifest.context_servers.keys().cloned().collect::<Vec<_>>();
-    if ids.is_empty() {
-        return;
-    }
 
     window
         .spawn(cx, async move |cx| {

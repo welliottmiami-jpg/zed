@@ -4,6 +4,7 @@ mod agent_diff;
 mod agent_model_selector;
 mod agent_panel;
 mod agent_registry_ui;
+mod agent_window;
 mod buffer_codegen;
 mod completion_provider;
 mod config_options;
@@ -80,6 +81,7 @@ pub use crate::agent_panel::{
     AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
+pub use crate::agent_window::{AgentUiHost, AgentWindow, AgentWindowDelegate};
 pub use crate::inline_assistant::InlineAssistant;
 pub use crate::message_editor::MessageEditorEvent;
 pub use crate::thread_metadata_store::ThreadId;
@@ -407,6 +409,10 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Opens the agent panel in a separate window.
+        OpenAgentInNewWindow,
+        /// Returns the agent window to its workspace dock.
+        ReturnAgentToDock,
     ]
 );
 

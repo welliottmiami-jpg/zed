@@ -643,6 +643,15 @@ impl ToolbarItemView for BufferSearchBar {
 }
 
 impl BufferSearchBar {
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        self.query_editor
+            .update(cx, |editor, cx| editor.rebind_window(window, cx));
+        self.replacement_editor
+            .update(cx, |editor, cx| editor.rebind_window(window, cx));
+    }
+
     pub fn query_editor_focused(&self) -> bool {
         self.query_editor_focused
     }

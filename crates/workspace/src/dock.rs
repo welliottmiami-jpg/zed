@@ -34,6 +34,12 @@ pub enum PanelEvent {
 pub use proto::PanelId;
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
+    fn presentation_window(&self, _cx: &App) -> Option<gpui::AnyWindowHandle> {
+        None
+    }
+    fn action_window(&self, _action: &dyn Action, _cx: &App) -> Option<gpui::AnyWindowHandle> {
+        None
+    }
     fn persistent_name() -> &'static str;
     fn panel_key() -> &'static str;
     /// The `Focusable::focus_handle` root identifies the panel's subtree for containment checks
@@ -104,6 +110,12 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
 }
 
 pub trait PanelHandle: Send + Sync {
+    fn presentation_window(&self, _cx: &App) -> Option<gpui::AnyWindowHandle> {
+        None
+    }
+    fn action_window(&self, _action: &dyn Action, _cx: &App) -> Option<gpui::AnyWindowHandle> {
+        None
+    }
     fn panel_id(&self) -> EntityId;
     fn persistent_name(&self) -> &'static str;
     fn panel_key(&self) -> &'static str;
@@ -155,6 +167,14 @@ impl<T> PanelHandle for Entity<T>
 where
     T: Panel,
 {
+    fn presentation_window(&self, cx: &App) -> Option<gpui::AnyWindowHandle> {
+        self.read(cx).presentation_window(cx)
+    }
+
+    fn action_window(&self, action: &dyn Action, cx: &App) -> Option<gpui::AnyWindowHandle> {
+        self.read(cx).action_window(action, cx)
+    }
+
     fn panel_id(&self) -> EntityId {
         Entity::entity_id(self)
     }
@@ -431,6 +451,8 @@ impl Dock {
         let focus_handle = cx.focus_handle();
         let workspace = cx.entity();
         let dock = cx.new(|cx| {
+            let entity_id = cx.entity_id();
+            cx.set_entity_window(entity_id, Some(window.window_handle()));
             let focus_subscription =
                 cx.on_focus(&focus_handle, window, |dock: &mut Dock, window, cx| {
                     if let Some(active_entry) = dock.active_panel_entry() {
@@ -581,10 +603,25 @@ impl Dock {
     }
 
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self
+            .active_panel()
+            .and_then(|panel| panel.presentation_window(cx))
+        {
+            if open {
+                cx.defer(move |cx| {
+                    target
+                        .update(cx, |_, window, _| window.activate_window())
+                        .log_err();
+                });
+                return;
+            }
+        }
         if open != self.is_open {
             self.is_open = open;
             if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(open, window, cx);
+                if active_panel.panel.presentation_window(cx).is_none() {
+                    active_panel.panel.set_active(open, window, cx);
+                }
             }
 
             cx.notify();
@@ -724,10 +761,28 @@ impl Dock {
                     }
                 })
             },
-            cx.subscribe_in(
-                &panel,
-                window,
-                move |this, panel, event, window, cx| match event {
+            cx.subscribe_in(&panel, window, move |this, panel, event, window, cx| {
+                if let Some(target) = panel.read(cx).presentation_window(cx)
+                    && !matches!(event, PanelEvent::ZoomOut)
+                {
+                    let close = matches!(event, PanelEvent::Close);
+                    let activate = matches!(event, PanelEvent::Activate | PanelEvent::ZoomIn);
+                    if close || activate {
+                        cx.defer(move |cx| {
+                            target
+                                .update(cx, |_, window, cx| {
+                                    if close {
+                                        window.dispatch_action(Box::new(crate::CloseWindow), cx);
+                                    } else {
+                                        window.activate_window();
+                                    }
+                                })
+                                .log_err();
+                        });
+                    }
+                    return;
+                }
+                match event {
                     PanelEvent::ZoomIn => {
                         this.set_panel_zoomed(&panel.to_any(), true, window, cx);
                         if !PanelHandle::panel_focus_handle(panel, cx).contains_focused(window, cx)
@@ -775,8 +830,8 @@ impl Dock {
                             this.set_open(false, window, cx);
                         }
                     }
-                },
-            ),
+                }
+            }),
         ];
 
         let index = match self
@@ -927,6 +982,10 @@ impl Dock {
         self.panel_entries.len()
     }
 
+    pub fn panels(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> {
+        self.panel_entries.iter().map(|entry| &entry.panel)
+    }
+
     pub fn has_agent_panel(&self, cx: &App) -> bool {
         self.panel_entries
             .iter()
@@ -934,6 +993,18 @@ impl Dock {
     }
 
     pub fn activate_panel(&mut self, panel_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self
+            .panel_entries
+            .get(panel_ix)
+            .and_then(|entry| entry.panel.presentation_window(cx))
+        {
+            cx.defer(move |cx| {
+                target
+                    .update(cx, |_, window, _| window.activate_window())
+                    .log_err();
+            });
+            return;
+        }
         if Some(panel_ix) != self.active_panel_index {
             self.restoration.discard_pending();
         }
@@ -1276,7 +1347,10 @@ impl Dock {
 impl Render for Dock {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context(cx);
-        if let Some(entry) = self.visible_entry() {
+        if let Some(entry) = self
+            .visible_entry()
+            .filter(|entry| entry.panel.presentation_window(cx).is_none())
+        {
             let position = self.position;
             let create_resize_handle = || {
                 let handle = div()

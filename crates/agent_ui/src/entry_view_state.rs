@@ -54,6 +54,7 @@ enum ToolCallSync {
 }
 
 pub struct EntryViewState {
+    ui_host: Option<crate::AgentUiHost>,
     workspace: WeakEntity<Workspace>,
     project: WeakEntity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
@@ -70,6 +71,33 @@ pub struct EntryViewState {
 }
 
 impl EntryViewState {
+    pub(crate) fn with_ui_host(mut self, host: crate::AgentUiHost) -> Self {
+        self.ui_host = Some(host);
+        self
+    }
+
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+        for entry in &self.entries {
+            match entry {
+                Entry::UserMessage { editor, .. } => {
+                    editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+                }
+                Entry::ToolCall(tool_call) => {
+                    for view in tool_call.content.values() {
+                        if let Ok(editor) = view.clone().downcast::<Editor>() {
+                            editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+                        } else if let Ok(terminal) = view.clone().downcast::<TerminalView>() {
+                            terminal.update(cx, |terminal, cx| terminal.rebind_window(window, cx));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn new(
         workspace: WeakEntity<Workspace>,
         project: WeakEntity<Project>,
@@ -78,6 +106,7 @@ impl EntryViewState {
         agent_id: AgentId,
     ) -> Self {
         Self {
+            ui_host: None,
             workspace,
             project,
             thread_store,
@@ -343,8 +372,11 @@ impl EntryViewState {
                     }
                 } else {
                     let source_blocks = source_blocks.to_vec();
+                    let ui_host = self.ui_host.clone().unwrap_or_else(|| {
+                        crate::AgentUiHost::for_workspace(self.workspace.clone(), window, cx)
+                    });
                     let message_editor = cx.new(|cx| {
-                        let mut editor = MessageEditor::new(
+                        let mut editor = MessageEditor::new_with_host(
                             self.workspace.clone(),
                             self.project.clone(),
                             self.thread_store.clone(),
@@ -355,6 +387,7 @@ impl EntryViewState {
                                 min_lines: 1,
                                 max_lines: None,
                             },
+                            ui_host,
                             window,
                             cx,
                         );

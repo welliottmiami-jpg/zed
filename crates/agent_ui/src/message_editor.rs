@@ -207,6 +207,7 @@ impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
 }
 
 pub struct MessageEditor {
+    ui_host: crate::AgentUiHost,
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
@@ -215,6 +216,7 @@ pub struct MessageEditor {
     agent_id: AgentId,
     thread_store: Option<Entity<ThreadStore>>,
     _subscriptions: Vec<Subscription>,
+    focus_subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
 }
 
@@ -331,7 +333,7 @@ async fn resolve_pasted_context_items(
     project_is_local: bool,
     supports_images: bool,
     entries: Vec<ClipboardEntry>,
-    cx: &mut gpui::AsyncWindowContext,
+    cx: &mut crate::agent_window::AgentUiAsyncContext,
 ) -> (Vec<ResolvedPastedContextItem>, Vec<Entity<Worktree>>) {
     let mut items = Vec::new();
     let mut added_worktrees = Vec::new();
@@ -404,7 +406,7 @@ fn insert_project_path_as_context(
     mention_set: Entity<MentionSet>,
     workspace: WeakEntity<Workspace>,
     supports_images: bool,
-    cx: &mut gpui::AsyncWindowContext,
+    cx: &mut crate::agent_window::AgentUiAsyncContext,
 ) -> Option<Task<()>> {
     let workspace = workspace.upgrade()?;
 
@@ -432,7 +434,7 @@ async fn insert_resolved_pasted_context_items(
     mention_set: Entity<MentionSet>,
     workspace: WeakEntity<Workspace>,
     supports_images: bool,
-    cx: &mut gpui::AsyncWindowContext,
+    cx: &mut crate::agent_window::AgentUiAsyncContext,
 ) {
     let mut path_mention_tasks = Vec::new();
 
@@ -468,6 +470,24 @@ async fn insert_resolved_pasted_context_items(
 }
 
 impl MessageEditor {
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+
+        self.editor
+            .update(cx, |editor, cx| editor.rebind_window(window, cx));
+        let focus = self.editor.focus_handle(cx);
+        self.focus_subscriptions = vec![
+            cx.on_focus_in(&focus, window, |_, _, cx| {
+                cx.emit(MessageEditorEvent::Focus)
+            }),
+            cx.on_focus_out(&focus, window, |_, _, _, cx| {
+                cx.emit(MessageEditorEvent::LostFocus)
+            }),
+        ];
+        cx.notify();
+    }
+
     pub fn new(
         workspace: WeakEntity<Workspace>,
         project: WeakEntity<Project>,
@@ -479,6 +499,36 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ui_host = crate::AgentUiHost::for_workspace(workspace.clone(), window, cx);
+        Self::new_with_host(
+            workspace,
+            project,
+            thread_store,
+            session_capabilities,
+            agent_id,
+            placeholder,
+            mode,
+            ui_host,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn new_with_host(
+        workspace: WeakEntity<Workspace>,
+        project: WeakEntity<Project>,
+        thread_store: Option<Entity<ThreadStore>>,
+        session_capabilities: SharedSessionCapabilities,
+        agent_id: AgentId,
+        placeholder: &str,
+        mode: EditorMode,
+        ui_host: crate::AgentUiHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(window.window_handle()));
+
         let language_registry = project
             .upgrade()
             .map(|project| project.read(cx).languages().clone());
@@ -525,6 +575,7 @@ impl MessageEditor {
 
             editor
         });
+        cx.set_entity_window(editor.entity_id(), Some(window.window_handle()));
         let mention_set = cx.new(|_cx| MentionSet::new(project, thread_store.clone()));
         let local_commands: SharedLocalCommands = Arc::new(RwLock::new(Vec::new()));
         let completion_provider = Rc::new(PromptCompletionProvider::new(
@@ -542,19 +593,19 @@ impl MessageEditor {
             editor.set_completion_provider(Some(completion_provider.clone()))
         });
 
-        cx.on_focus_in(&editor.focus_handle(cx), window, |_, _, cx| {
-            cx.emit(MessageEditorEvent::Focus)
-        })
-        .detach();
-        cx.on_focus_out(&editor.focus_handle(cx), window, |_, _, _, cx| {
-            cx.emit(MessageEditorEvent::LostFocus)
-        })
-        .detach();
+        let focus_subscriptions = vec![
+            cx.on_focus_in(&editor.focus_handle(cx), window, |_, _, cx| {
+                cx.emit(MessageEditorEvent::Focus)
+            }),
+            cx.on_focus_out(&editor.focus_handle(cx), window, |_, _, _, cx| {
+                cx.emit(MessageEditorEvent::LostFocus)
+            }),
+        ];
 
         let mut has_hint = false;
         let mut subscriptions = Vec::new();
 
-        subscriptions.push(cx.subscribe_in(&editor, window, {
+        subscriptions.push(ui_host.subscribe_in(cx, &editor, window, {
             move |this, editor, event, window, cx| {
                 let input_attempted_text = match event {
                     EditorEvent::InputHandled { text, .. } => Some(text),
@@ -623,6 +674,8 @@ impl MessageEditor {
         }
 
         Self {
+            ui_host,
+            focus_subscriptions,
             editor,
             mention_set,
             workspace,
@@ -996,40 +1049,46 @@ impl MessageEditor {
         self.insert_context_prefix(&prefix, window, cx);
     }
 
-    fn insert_context_prefix(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn insert_context_prefix(
+        &mut self,
+        prefix: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let editor = self.editor.clone();
         let prefix = prefix.to_string();
 
-        cx.spawn_in(window, async move |_, cx| {
-            editor
-                .update_in(cx, |editor, window, cx| {
-                    let menu_is_open =
-                        editor.context_menu().borrow().as_ref().is_some_and(|menu| {
-                            matches!(menu, CodeContextMenu::Completions(_)) && menu.visible()
-                        });
+        self.ui_host
+            .spawn(cx, async move |_, cx| {
+                editor
+                    .update_in(cx, |editor, window, cx| {
+                        let menu_is_open =
+                            editor.context_menu().borrow().as_ref().is_some_and(|menu| {
+                                matches!(menu, CodeContextMenu::Completions(_)) && menu.visible()
+                            });
 
-                    let has_prefix = {
-                        let snapshot = editor.display_snapshot(cx);
-                        let cursor = editor.selections.newest::<text::Point>(&snapshot).head();
-                        let offset = cursor.to_offset(&snapshot);
-                        let buffer_snapshot = snapshot.buffer_snapshot();
-                        let prefix_char_count = prefix.chars().count();
-                        buffer_snapshot
-                            .reversed_chars_at(offset)
-                            .take(prefix_char_count)
-                            .eq(prefix.chars().rev())
-                    };
+                        let has_prefix = {
+                            let snapshot = editor.display_snapshot(cx);
+                            let cursor = editor.selections.newest::<text::Point>(&snapshot).head();
+                            let offset = cursor.to_offset(&snapshot);
+                            let buffer_snapshot = snapshot.buffer_snapshot();
+                            let prefix_char_count = prefix.chars().count();
+                            buffer_snapshot
+                                .reversed_chars_at(offset)
+                                .take(prefix_char_count)
+                                .eq(prefix.chars().rev())
+                        };
 
-                    if menu_is_open && has_prefix {
-                        return;
-                    }
+                        if menu_is_open && has_prefix {
+                            return;
+                        }
 
-                    editor.insert(&prefix, window, cx);
-                    editor.show_completions(&editor::actions::ShowCompletions, window, cx);
-                })
-                .log_err();
-        })
-        .detach();
+                        editor.insert(&prefix, window, cx);
+                        editor.show_completions(&editor::actions::ShowCompletions, window, cx);
+                    })
+                    .log_err();
+            })
+            .detach();
     }
 
     fn chat(&mut self, _: &Chat, _: &mut Window, cx: &mut Context<Self>) {
@@ -1383,7 +1442,7 @@ impl MessageEditor {
     fn handle_pasted_context(
         &mut self,
         clipboard: &ClipboardItem,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if matches!(
@@ -1407,14 +1466,14 @@ impl MessageEditor {
         let workspace = self.workspace.clone();
         let entries = clipboard.clone().into_entries().collect::<Vec<_>>();
 
-        window
-            .spawn(cx, async move |mut cx| {
+        self.ui_host
+            .spawn(cx, async move |_, cx| {
                 let (items, added_worktrees) = resolve_pasted_context_items(
                     project,
                     project_is_local,
                     supports_images,
                     entries,
-                    &mut cx,
+                    cx,
                 )
                 .await;
                 insert_resolved_pasted_context_items(
@@ -1424,7 +1483,7 @@ impl MessageEditor {
                     mention_set,
                     workspace,
                     supports_images,
-                    &mut cx,
+                    cx,
                 )
                 .await;
                 Ok::<(), anyhow::Error>(())
@@ -1468,7 +1527,7 @@ impl MessageEditor {
         .detach();
     }
 
-    pub fn insert_branch_diff_crease(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn insert_branch_diff_crease(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -1484,8 +1543,8 @@ impl MessageEditor {
         let mention_set = self.mention_set.clone();
         let weak_workspace = self.workspace.clone();
 
-        window
-            .spawn(cx, async move |cx| {
+        self.ui_host
+            .spawn(cx, async move |_, cx| {
                 let base_ref: SharedString = default_branch_receiver
                     .await
                     .ok()
@@ -1647,7 +1706,7 @@ impl MessageEditor {
         }
     }
 
-    pub fn add_images_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn add_images_from_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.session_capabilities.read().supports_images() {
             return;
         }
@@ -1663,8 +1722,8 @@ impl MessageEditor {
             prompt: Some("Select Images".into()),
         });
 
-        window
-            .spawn(cx, async move |cx| {
+        self.ui_host
+            .spawn(cx, async move |_, cx| {
                 let paths = match paths_receiver.await {
                     Ok(Ok(Some(paths))) => paths,
                     _ => return Ok::<(), anyhow::Error>(()),

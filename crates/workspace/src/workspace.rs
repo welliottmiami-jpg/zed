@@ -1921,6 +1921,8 @@ impl Workspace {
         cx.emit(Event::PaneAdded(center_pane.clone()));
 
         let any_window_handle = window.window_handle();
+        let entity_id = cx.entity_id();
+        cx.set_entity_window(entity_id, Some(any_window_handle));
         app_state.workspace_store.update(cx, |store, _| {
             store
                 .workspaces
@@ -2460,6 +2462,26 @@ impl Workspace {
         self.weak_self.clone()
     }
 
+    pub fn window_handle(&self, cx: &App) -> Option<gpui::AnyWindowHandle> {
+        self.app_state
+            .workspace_store
+            .read(cx)
+            .workspaces_with_windows()
+            .find_map(|(window, workspace)| (workspace == &self.weak_self).then_some(window))
+    }
+
+    pub fn activate_in_window(workspace: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        if let Some(owner) = window.root::<MultiWorkspace>().flatten() {
+            owner.update(cx, |owner, cx| {
+                if owner.workspace() != workspace
+                    && owner.workspaces().any(|held| held == workspace)
+                {
+                    owner.activate(workspace.clone(), None, window, cx);
+                }
+            });
+        }
+    }
+
     pub fn left_dock(&self) -> &Entity<Dock> {
         &self.left_dock
     }
@@ -2877,6 +2899,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(target) = panel.read(cx).presentation_window(cx) {
+            cx.defer(move |cx| {
+                target
+                    .update(cx, |_, window, _| window.remove_window())
+                    .log_err();
+            });
+        }
         for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
             dock.update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
         }
@@ -4807,6 +4836,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self
+            .panel::<T>(cx)
+            .is_some_and(|panel| panel.read(cx).presentation_window(cx).is_some())
+        {
+            self.focus_panel::<T>(window, cx);
+            return true;
+        }
         let mut did_focus_panel = false;
         self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
             did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
@@ -4843,6 +4879,26 @@ impl Workspace {
         let mut panel = None;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_proto_id(panel_id) {
+                let detached = dock
+                    .read(cx)
+                    .panels()
+                    .nth(panel_index)
+                    .cloned()
+                    .filter(|panel| panel.presentation_window(cx).is_some());
+                if let Some(panel) = detached {
+                    if let Some(target) = panel.presentation_window(cx) {
+                        let focus = panel.activation_focus_handle(cx);
+                        cx.defer(move |cx| {
+                            target
+                                .update(cx, |_, window, cx| {
+                                    window.activate_window();
+                                    focus.focus(window, cx);
+                                })
+                                .log_err();
+                        });
+                    }
+                    return Some(panel);
+                }
                 panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
                     dock.set_open(true, window, cx);
@@ -4867,6 +4923,24 @@ impl Workspace {
         cx: &mut Context<Self>,
         should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
+        if let Some(panel) = self.panel::<T>(cx)
+            && let Some(target) = panel.read(cx).presentation_window(cx)
+        {
+            let focus = panel.read(cx).activation_focus_handle(cx);
+            if target == window.window_handle() {
+                focus.focus(window, cx);
+            } else {
+                cx.defer(move |cx| {
+                    target
+                        .update(cx, |_, window, cx| {
+                            window.activate_window();
+                            focus.focus(window, cx);
+                        })
+                        .log_err();
+                });
+            }
+            return Some(Arc::new(panel));
+        }
         let mut result_panel = None;
         let mut serialize = false;
         for dock in self.all_docks() {
@@ -4908,6 +4982,12 @@ impl Workspace {
 
     /// Open the panel of the given type
     pub fn open_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.panel::<T>(cx)
+            && panel.read(cx).presentation_window(cx).is_some()
+        {
+            self.focus_panel::<T>(window, cx);
+            return;
+        }
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 dock.update(cx, |dock, cx| {
@@ -5111,6 +5191,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        if let Some(target) = self
+            .window_handle(cx)
+            .filter(|target| *target != window.window_handle())
+        {
+            return cx.spawn(async move |workspace, cx| {
+                target
+                    .update(cx, |_, window, cx| {
+                        window.activate_window();
+                        if let Some(workspace) = workspace.upgrade() {
+                            Workspace::activate_in_window(&workspace, window, cx);
+                        }
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.open_abs_path(abs_path, options, window, cx)
+                        })
+                    })??
+                    .await
+            });
+        }
         cx.spawn_in(window, async move |workspace, cx| {
             let open_paths_task_result = workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -5175,6 +5273,34 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        let path: ProjectPath = path.into();
+        if let Some(target) = self
+            .window_handle(cx)
+            .filter(|target| *target != window.window_handle())
+        {
+            let workspace = self.weak_self.clone();
+            return cx.spawn(async move |cx| {
+                target
+                    .update(cx, |_, window, cx| {
+                        window.activate_window();
+                        if let Some(workspace) = workspace.upgrade() {
+                            Workspace::activate_in_window(&workspace, window, cx);
+                        }
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.open_path_preview(
+                                path,
+                                pane,
+                                focus_item,
+                                allow_preview,
+                                activate,
+                                window,
+                                cx,
+                            )
+                        })
+                    })??
+                    .await
+            });
+        }
         let reveal_if_open = pane.is_none() && WorkspaceSettings::get_global(cx).reveal_if_open;
         let requested_pane = pane.unwrap_or_else(|| {
             self.last_active_center_pane.clone().unwrap_or_else(|| {
@@ -5186,7 +5312,7 @@ impl Workspace {
         });
 
         let workspace = self.weak_self.clone();
-        let project_path = path.into();
+        let project_path = path;
         let task = self.load_path(project_path.clone(), window, cx);
         window.spawn(cx, async move |cx| {
             let (project_entry_id, build_item) = task.await?;
@@ -8703,7 +8829,41 @@ impl Workspace {
 
         self.workspace_actions.push(Box::new(move |div, _, _, cx| {
             let callback = callback.clone();
-            div.on_action(cx.listener(move |workspace, event, window, cx| {
+            div.on_action(cx.listener(move |workspace, event: &A, window, cx| {
+                let target = workspace
+                    .all_docks()
+                    .into_iter()
+                    .find_map(|dock| {
+                        dock.read(cx)
+                            .panels()
+                            .find_map(|panel| panel.action_window(event, cx))
+                    })
+                    .or_else(|| workspace.window_handle(cx));
+                if let Some(target) = target.filter(|target| *target != window.window_handle()) {
+                    let workspace = cx.weak_entity();
+                    let event = event.boxed_clone();
+                    let callback = callback.clone();
+                    cx.defer(move |cx| {
+                        target
+                            .update(cx, |_, window, cx| {
+                                window.activate_window();
+                                if let Some(workspace) = workspace.upgrade() {
+                                    Workspace::activate_in_window(&workspace, window, cx);
+                                }
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        if let Some(event) = event.as_any().downcast_ref::<A>() {
+                                            callback(workspace, event, window, cx);
+                                        } else {
+                                            log::error!("Cloned workspace action changed type");
+                                        }
+                                    })
+                                    .log_err();
+                            })
+                            .log_err();
+                    });
+                    return;
+                }
                 (callback)(workspace, event, window, cx)
             }))
         }));
@@ -8717,7 +8877,7 @@ impl Workspace {
         self
     }
 
-    fn add_workspace_actions_listeners(
+    pub fn add_workspace_actions_listeners(
         &self,
         mut div: Div,
         window: &mut Window,
