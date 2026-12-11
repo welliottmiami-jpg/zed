@@ -167,6 +167,7 @@ pub struct TerminalView {
     rename_editor_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     focus_subscriptions: Vec<Subscription>,
+    window_handle: gpui::AnyWindowHandle,
     _terminal_subscriptions: Vec<Subscription>,
 }
 
@@ -222,7 +223,11 @@ impl Focusable for TerminalView {
 }
 
 impl TerminalView {
-    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rebind_self_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.window_handle == window.window_handle() {
+            return false;
+        }
+        self.window_handle = window.window_handle();
         let entity_id = cx.entity_id();
         cx.set_entity_window(entity_id, Some(window.window_handle()));
         self.focus_subscriptions = vec![
@@ -233,6 +238,16 @@ impl TerminalView {
                 this.focus_out(window, cx)
             }),
         ];
+        true
+    }
+
+    pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rebind_self_if_needed(window, cx) {
+            return;
+        }
+        if self.focus_handle.contains_focused(window, cx) {
+            self.focus_in(window, cx);
+        }
         if let Some(editor) = &self.rename_editor {
             editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
         }
@@ -333,6 +348,7 @@ impl TerminalView {
             rename_editor_subscription: None,
             _subscriptions: subscriptions,
             focus_subscriptions,
+            window_handle: window.window_handle(),
             _terminal_subscriptions: terminal_subscriptions,
         }
     }
@@ -1469,6 +1485,19 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rebind_self_if_needed(window, cx) {
+            let rename_editor = self.rename_editor.clone();
+            let focus_handle = self.focus_handle.clone();
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if let Some(editor) = rename_editor {
+                    editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+                }
+                if focus_handle.contains_focused(window, cx) {
+                    weak.update(cx, |this, cx| this.focus_in(window, cx)).ok();
+                }
+            });
+        }
         // TODO: this should be moved out of render
         self.scroll_handle.update(self.terminal.read(cx));
 

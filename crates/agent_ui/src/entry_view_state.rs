@@ -76,28 +76,6 @@ impl EntryViewState {
         self
     }
 
-    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity_id = cx.entity_id();
-        cx.set_entity_window(entity_id, Some(window.window_handle()));
-        for entry in &self.entries {
-            match entry {
-                Entry::UserMessage { editor, .. } => {
-                    editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
-                }
-                Entry::ToolCall(tool_call) => {
-                    for view in tool_call.content.values() {
-                        if let Ok(editor) = view.clone().downcast::<Editor>() {
-                            editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
-                        } else if let Ok(terminal) = view.clone().downcast::<TerminalView>() {
-                            terminal.update(cx, |terminal, cx| terminal.rebind_window(window, cx));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     pub fn new(
         workspace: WeakEntity<Workspace>,
         project: WeakEntity<Project>,

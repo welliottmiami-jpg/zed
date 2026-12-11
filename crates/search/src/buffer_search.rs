@@ -94,6 +94,7 @@ pub struct BufferSearchBar {
     regex_language: Option<Arc<Language>>,
     splittable_editor: Option<WeakEntity<SplittableEditor>>,
     _splittable_editor_subscription: Option<Subscription>,
+    window_handle: gpui::AnyWindowHandle,
 }
 
 impl EventEmitter<Event> for BufferSearchBar {}
@@ -644,6 +645,10 @@ impl ToolbarItemView for BufferSearchBar {
 
 impl BufferSearchBar {
     pub fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_handle == window.window_handle() {
+            return;
+        }
+        self.window_handle = window.window_handle();
         let entity_id = cx.entity_id();
         cx.set_entity_window(entity_id, Some(window.window_handle()));
         self.query_editor
@@ -840,6 +845,7 @@ impl BufferSearchBar {
             regex_language: None,
             splittable_editor: None,
             _splittable_editor_subscription: None,
+            window_handle: window.window_handle(),
         }
     }
 

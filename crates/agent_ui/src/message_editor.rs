@@ -217,6 +217,7 @@ pub struct MessageEditor {
     thread_store: Option<Entity<ThreadStore>>,
     _subscriptions: Vec<Subscription>,
     focus_subscriptions: Vec<Subscription>,
+    window_handle: gpui::AnyWindowHandle,
     _parse_slash_command_task: Task<()>,
 }
 
@@ -470,12 +471,14 @@ async fn insert_resolved_pasted_context_items(
 }
 
 impl MessageEditor {
-    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn rebind_self_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.window_handle == window.window_handle() {
+            return false;
+        }
+        self.window_handle = window.window_handle();
         let entity_id = cx.entity_id();
         cx.set_entity_window(entity_id, Some(window.window_handle()));
 
-        self.editor
-            .update(cx, |editor, cx| editor.rebind_window(window, cx));
         let focus = self.editor.focus_handle(cx);
         self.focus_subscriptions = vec![
             cx.on_focus_in(&focus, window, |_, _, cx| {
@@ -485,7 +488,18 @@ impl MessageEditor {
                 cx.emit(MessageEditorEvent::LostFocus)
             }),
         ];
-        cx.notify();
+        true
+    }
+
+    pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rebind_self_if_needed(window, cx) {
+            return;
+        }
+        self.editor
+            .update(cx, |editor, cx| editor.rebind_window(window, cx));
+        if self.editor.focus_handle(cx).contains_focused(window, cx) {
+            cx.emit(MessageEditorEvent::Focus);
+        }
     }
 
     pub fn new(
@@ -684,6 +698,7 @@ impl MessageEditor {
             agent_id,
             thread_store,
             _subscriptions: subscriptions,
+            window_handle: window.window_handle(),
             _parse_slash_command_task: Task::ready(()),
         }
     }
@@ -2125,7 +2140,18 @@ impl Focusable for MessageEditor {
 }
 
 impl Render for MessageEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rebind_self_if_needed(window, cx) {
+            let editor = self.editor.clone();
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+                if editor.focus_handle(cx).contains_focused(window, cx) {
+                    weak.update(cx, |_, cx| cx.emit(MessageEditorEvent::Focus))
+                        .ok();
+                }
+            });
+        }
         div()
             .key_context("MessageEditor")
             .on_action(cx.listener(Self::chat))

@@ -1568,6 +1568,9 @@ struct DispatchingKeystrokes {
     task: Option<Shared<Task<()>>>,
 }
 
+type RegisteredWorkspaceAction =
+    Arc<dyn Fn(&mut Workspace, &dyn Action, &mut Window, &mut Context<Workspace>)>;
+
 /// Collects everything project-related for a certain window opened.
 /// In some way, is a counterpart of a window, as the [`WindowHandle`] could be downcast into `Workspace`.
 ///
@@ -1577,6 +1580,7 @@ struct DispatchingKeystrokes {
 pub struct Workspace {
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
+    registered_actions: HashMap<TypeId, Vec<RegisteredWorkspaceAction>>,
     zoomed: Option<AnyWeakView>,
     previous_dock_drag_coordinates: Option<Point<Pixels>>,
     zoomed_position: Option<DockPosition>,
@@ -2131,6 +2135,7 @@ impl Workspace {
             _subscriptions: subscriptions,
             pane_history_timestamp,
             workspace_actions: Default::default(),
+            registered_actions: HashMap::default(),
             // This data will be incorrect, but it will be overwritten by the time it needs to be used.
             bounds: Default::default(),
             centered_layout: false,
@@ -8827,6 +8832,16 @@ impl Workspace {
     ) -> &mut Self {
         let callback = Arc::new(callback);
 
+        let fallback_callback = callback.clone();
+        self.registered_actions
+            .entry(TypeId::of::<A>())
+            .or_default()
+            .push(Arc::new(move |workspace, action, window, cx| {
+                if let Some(action) = action.as_any().downcast_ref::<A>() {
+                    (fallback_callback)(workspace, action, window, cx);
+                }
+            }));
+
         self.workspace_actions.push(Box::new(move |div, _, _, cx| {
             let callback = callback.clone();
             div.on_action(cx.listener(move |workspace, event: &A, window, cx| {
@@ -8869,6 +8884,81 @@ impl Workspace {
         }));
         self
     }
+
+    pub fn has_registered_action(&self, action_type: TypeId) -> bool {
+        self.registered_actions.contains_key(&action_type)
+    }
+
+    pub fn dispatch_registered_action(
+        &mut self,
+        action: &dyn Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(handlers) = self
+            .registered_actions
+            .get(&action.as_any().type_id())
+            .cloned()
+        else {
+            return false;
+        };
+        if handlers.is_empty() {
+            return false;
+        }
+        let target = self
+            .all_docks()
+            .into_iter()
+            .find_map(|dock| {
+                dock.read(cx)
+                    .panels()
+                    .find_map(|panel| panel.action_window(action, cx))
+            })
+            .or_else(|| self.window_handle(cx));
+        if let Some(target) = target.filter(|target| *target != window.window_handle()) {
+            let workspace = cx.weak_entity();
+            let action = action.boxed_clone();
+            cx.defer(move |cx| {
+                target
+                    .update(cx, |_, window, cx| {
+                        window.activate_window();
+                        if let Some(workspace) = workspace.upgrade() {
+                            Workspace::activate_in_window(&workspace, window, cx);
+                        }
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.invoke_registered_actions(
+                                    &handlers,
+                                    action.as_ref(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .log_err();
+                    })
+                    .log_err();
+            });
+            return true;
+        }
+        self.invoke_registered_actions(&handlers, action, window, cx)
+    }
+
+    fn invoke_registered_actions(
+        &mut self,
+        handlers: &[RegisteredWorkspaceAction],
+        action: &dyn Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for handler in handlers {
+            cx.stop_propagation();
+            handler(self, action, window, cx);
+            if !cx.is_propagating() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn register_action_renderer(
         &mut self,
         callback: impl Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div + 'static,

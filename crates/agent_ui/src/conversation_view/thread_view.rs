@@ -815,6 +815,7 @@ pub struct ThreadView {
     dismissed_skill_loading_issues: HashSet<SkillLoadingIssue>,
     pub(crate) thread_search_bar: Option<Entity<super::thread_search_bar::ThreadSearchBar>>,
     pub(crate) thread_search_visible: bool,
+    window_handle: gpui::AnyWindowHandle,
 }
 impl Focusable for ThreadView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -824,11 +825,17 @@ impl Focusable for ThreadView {
 
 impl ThreadView {
     pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_handle == window.window_handle() {
+            return;
+        }
+        self.window_handle = window.window_handle();
         let entity_id = cx.entity_id();
         cx.set_entity_window(entity_id, Some(window.window_handle()));
+        cx.set_entity_window(
+            self.entry_view_state.entity_id(),
+            Some(window.window_handle()),
+        );
 
-        self.entry_view_state
-            .update(cx, |state, cx| state.rebind_window(window, cx));
         self.title_editor
             .update(cx, |editor, cx| editor.rebind_window(window, cx));
         self.permission_dropdown_handle.hide(cx);
@@ -866,7 +873,6 @@ impl ThreadView {
                     .update(cx, |editor, cx| editor.rebind_window(window, cx));
             });
         }
-        cx.notify();
     }
 
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -1401,6 +1407,7 @@ impl ThreadView {
             dismissed_skill_loading_issues: HashSet::default(),
             thread_search_bar: None,
             thread_search_visible: false,
+            window_handle: window.window_handle(),
         };
 
         this.sync_reported_activity(cx);
@@ -13912,6 +13919,16 @@ impl ThreadView {
 
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_handle != window.window_handle() {
+            self.window_handle = window.window_handle();
+            let entity_id = cx.entity_id();
+            cx.set_entity_window(entity_id, Some(window.window_handle()));
+            cx.set_entity_window(
+                self.entry_view_state.entity_id(),
+                Some(window.window_handle()),
+            );
+        }
+
         // Keep the message editor's local slash commands in sync with the
         // current availability of feedback/sharing, which can change between
         // renders (settings, connection state, feature flags).

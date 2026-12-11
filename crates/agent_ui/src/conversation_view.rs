@@ -834,6 +834,7 @@ pub struct ConversationView {
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
     request_elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     _subscriptions: Vec<Subscription>,
+    window_handle: gpui::AnyWindowHandle,
 }
 
 impl ConversationView {
@@ -841,19 +842,23 @@ impl ConversationView {
         &self.ui_host
     }
 
+    #[cfg(test)]
+    pub(crate) fn window_handle(&self) -> gpui::AnyWindowHandle {
+        self.window_handle
+    }
+
     pub(crate) fn rebind_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_handle == window.window_handle() {
+            return;
+        }
+        self.window_handle = window.window_handle();
         let entity_id = cx.entity_id();
         cx.set_entity_window(entity_id, Some(window.window_handle()));
 
         self.dismiss_notifications(cx);
-        let views: Vec<_> = self
-            .as_connected()
-            .map(|connected| connected.threads.values().cloned().collect())
-            .unwrap_or_default();
-        for view in views {
-            view.update(cx, |view, cx| view.rebind_window(window, cx));
+        if let Some(active) = self.active_thread().cloned() {
+            active.update(cx, |view, cx| view.rebind_window(window, cx));
         }
-        cx.notify();
     }
 
     pub fn has_auth_methods(&self) -> bool {
@@ -954,7 +959,8 @@ impl ConversationView {
         };
 
         connected.navigate_to_thread(session_id);
-        if let Some(view) = self.active_thread() {
+        if let Some(view) = self.active_thread().cloned() {
+            view.update(cx, |view, cx| view.rebind_window(window, cx));
             view.read(cx).activation_focus_handle(cx).focus(window, cx);
         }
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
@@ -1239,6 +1245,7 @@ impl ConversationView {
             request_elicitation_form_states: HashMap::default(),
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
+            window_handle: window.window_handle(),
         }
     }
 

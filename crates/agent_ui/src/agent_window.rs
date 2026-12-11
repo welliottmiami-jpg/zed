@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     ops::{Deref, DerefMut},
     rc::Rc,
 };
@@ -22,17 +22,19 @@ pub struct AgentUiHost(Rc<AgentUiHostState>);
 
 struct AgentUiHostState {
     workspace: WeakEntity<Workspace>,
-    workspace_store: Option<Entity<WorkspaceStore>>,
-    initial_window: AnyWindowHandle,
+    workspace_store: OnceCell<Entity<WorkspaceStore>>,
+    editor_window: Cell<AnyWindowHandle>,
     detached: Cell<Option<WindowHandle<AgentWindow>>>,
 }
 
 impl AgentUiHost {
     pub(crate) fn new(workspace: &Workspace, window: &Window) -> Self {
+        let workspace_store = OnceCell::new();
+        let _ = workspace_store.set(workspace.app_state().workspace_store.clone());
         Self(Rc::new(AgentUiHostState {
             workspace: workspace.weak_handle(),
-            workspace_store: Some(workspace.app_state().workspace_store.clone()),
-            initial_window: window.window_handle(),
+            workspace_store,
+            editor_window: Cell::new(window.window_handle()),
             detached: Cell::new(None),
         }))
     }
@@ -40,15 +42,12 @@ impl AgentUiHost {
     pub(crate) fn for_workspace(
         workspace: WeakEntity<Workspace>,
         window: &Window,
-        cx: &App,
+        _cx: &App,
     ) -> Self {
-        if let Some(workspace) = workspace.upgrade() {
-            return Self::new(workspace.read(cx), window);
-        }
         Self(Rc::new(AgentUiHostState {
             workspace,
-            workspace_store: None,
-            initial_window: window.window_handle(),
+            workspace_store: OnceCell::new(),
+            editor_window: Cell::new(window.window_handle()),
             detached: Cell::new(None),
         }))
     }
@@ -58,8 +57,23 @@ impl AgentUiHost {
     }
 
     pub fn editor_window(&self, cx: &App) -> AnyWindowHandle {
-        self.0
-            .workspace_store
+        let cached = self.0.editor_window.get();
+        if cx.contains_window(cached) {
+            return cached;
+        }
+        let workspace_store = self.0.workspace_store.get().cloned().or_else(|| {
+            let store = self
+                .0
+                .workspace
+                .upgrade()?
+                .read(cx)
+                .app_state()
+                .workspace_store
+                .clone();
+            let _ = self.0.workspace_store.set(store.clone());
+            Some(store)
+        });
+        let resolved = workspace_store
             .as_ref()
             .and_then(|store| {
                 store
@@ -69,7 +83,9 @@ impl AgentUiHost {
                         (workspace == &self.0.workspace).then_some(window)
                     })
             })
-            .unwrap_or(self.0.initial_window)
+            .unwrap_or(cached);
+        self.0.editor_window.set(resolved);
+        resolved
     }
 
     pub fn window(&self, cx: &App) -> AnyWindowHandle {
@@ -95,16 +111,18 @@ impl AgentUiHost {
     ) -> gpui::Subscription {
         let entity = cx.weak_entity();
         let host = self.clone();
-        App::subscribe(cx, emitter, move |emitter, event, cx| {
+        App::subscribe_while(cx, emitter, move |emitter, event, cx| {
+            let Some(entity) = entity.upgrade() else {
+                return false;
+            };
             host.window(cx)
                 .update(cx, |_, window, cx| {
-                    entity
-                        .update(cx, |entity, cx| {
-                            callback(entity, &emitter, event, window, cx)
-                        })
-                        .log_err();
+                    entity.update(cx, |entity, cx| {
+                        callback(entity, &emitter, event, window, cx)
+                    });
                 })
-                .log_err();
+                .ok();
+            true
         })
     }
 
@@ -117,14 +135,16 @@ impl AgentUiHost {
     ) -> gpui::Subscription {
         let entity = cx.weak_entity();
         let host = self.clone();
-        App::observe(cx, observed, move |observed, cx| {
+        App::observe_while(cx, observed, move |observed, cx| {
+            let Some(entity) = entity.upgrade() else {
+                return false;
+            };
             host.window(cx)
                 .update(cx, |_, window, cx| {
-                    entity
-                        .update(cx, |entity, cx| callback(entity, observed, window, cx))
-                        .log_err();
+                    entity.update(cx, |entity, cx| callback(entity, observed, window, cx));
                 })
-                .log_err();
+                .ok();
+            true
         })
     }
 
@@ -136,14 +156,16 @@ impl AgentUiHost {
     ) -> gpui::Subscription {
         let entity = cx.weak_entity();
         let host = self.clone();
-        App::observe_global::<G>(cx, move |cx| {
+        App::observe_global_while::<G>(cx, move |cx| {
+            let Some(entity) = entity.upgrade() else {
+                return false;
+            };
             host.window(cx)
                 .update(cx, |_, window, cx| {
-                    entity
-                        .update(cx, |entity, cx| callback(entity, window, cx))
-                        .log_err();
+                    entity.update(cx, |entity, cx| callback(entity, window, cx));
                 })
-                .log_err();
+                .ok();
+            true
         })
     }
 
@@ -349,13 +371,55 @@ pub trait AgentWindowDelegate: 'static {
     );
 }
 
+struct AgentWindowActionFallback {
+    host: AgentUiHost,
+}
+
+impl gpui::WindowActionFallback for AgentWindowActionFallback {
+    fn is_action_available(&self, action: &dyn gpui::Action, cx: &App) -> bool {
+        self.host.workspace().upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .has_registered_action(action.as_any().type_id())
+        })
+    }
+
+    fn dispatch_action(
+        &self,
+        action: &dyn gpui::Action,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.host.workspace().upgrade().is_some_and(|workspace| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.dispatch_registered_action(action, window, cx)
+            })
+        })
+    }
+}
+
+fn compute_agent_window_title(workspace: &Entity<Workspace>, cx: &App) -> SharedString {
+    let worktree_name = workspace
+        .read(cx)
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).root_name_str().to_string())
+        .unwrap_or_else(|| "Zed".into());
+    format!("Agent — {worktree_name}").into()
+}
+
 pub struct AgentWindow {
     panel: Entity<AgentPanel>,
     host: AgentUiHost,
     titlebar: Entity<PlatformTitleBar>,
+    title: SharedString,
     overlay: Option<AnyView>,
     overlay_subscriptions: Vec<gpui::Subscription>,
     _owner_subscriptions: Vec<gpui::Subscription>,
+    #[cfg(test)]
+    render_count: Cell<usize>,
 }
 
 impl AgentWindow {
@@ -403,7 +467,13 @@ impl AgentWindow {
             cx,
         )));
         options.show = true;
+        let initial_title = compute_agent_window_title(&workspace, cx);
+        let project = workspace.read(cx).project().clone();
+        let weak_workspace = workspace.downgrade();
         let detached = cx.open_window(options, |window, cx| {
+            window.set_action_fallback(Some(Rc::new(AgentWindowActionFallback {
+                host: host.clone(),
+            })));
             cx.new(|cx| {
                 let titlebar = cx.new(|cx| PlatformTitleBar::new("agent-window-titlebar", cx));
                 cx.observe_global_in::<settings::SettingsStore>(window, |_, window, cx| {
@@ -411,6 +481,27 @@ impl AgentWindow {
                     cx.notify();
                 })
                 .detach();
+                let title_subscription = cx.subscribe_in(
+                    &project,
+                    window,
+                    move |this: &mut Self, _, event: &project::Event, window, cx| {
+                        if matches!(
+                            event,
+                            project::Event::WorktreeAdded(_)
+                                | project::Event::WorktreeRemoved(_)
+                                | project::Event::WorktreeOrderChanged
+                                | project::Event::WorktreePathsChanged { .. }
+                        ) && let Some(workspace) = weak_workspace.upgrade()
+                        {
+                            let new_title = compute_agent_window_title(&workspace, cx);
+                            if this.title != new_title {
+                                this.title = new_title;
+                                window.set_window_title(&this.title);
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
                 let handle = window.window_handle();
                 cx.on_release(move |this: &mut Self, _| {
                     if this.host.detached_window().map(Into::into) == Some(handle) {
@@ -428,9 +519,12 @@ impl AgentWindow {
                     panel: panel.clone(),
                     host: host.clone(),
                     titlebar,
+                    title: initial_title,
                     overlay: None,
                     overlay_subscriptions: Vec::new(),
-                    _owner_subscriptions: Vec::new(),
+                    _owner_subscriptions: vec![title_subscription],
+                    #[cfg(test)]
+                    render_count: Cell::new(0),
                 }
             })
         })?;
@@ -503,8 +597,8 @@ impl AgentWindow {
         cx.defer(move |cx| {
             detached
                 .update(cx, |this, window, cx| {
-                    this._owner_subscriptions = owner_subscriptions;
-                    window.set_window_title("Agent");
+                    this._owner_subscriptions.extend(owner_subscriptions);
+                    window.set_window_title(&this.title);
                     this.panel.update(cx, |panel, cx| {
                         panel.did_transfer_window(window, cx);
                         panel.activation_focus_handle(cx).focus(window, cx);
@@ -1139,29 +1233,243 @@ mod tests {
             workspace.panel::<AgentPanel>(cx).is_none()
         }));
     }
+
+    #[gpui::test]
+    async fn main_window_activity_does_not_redraw_companion(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup(cx).await;
+        let companion = detach(&panel, &mut cx);
+        cx.run_until_parked();
+        let initial_renders = companion
+            .read_with(&cx, |host, _| host.render_count.get())
+            .expect("companion");
+
+        let docks =
+            workspace.read_with(&cx, |workspace, _| workspace.all_docks().map(Clone::clone));
+        for dock in docks {
+            dock.update(&mut cx, |_, cx| cx.notify());
+        }
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let editor = cx.new(|cx| editor::Editor::multi_line(window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("main window edit", window, cx);
+        });
+        workspace.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        assert_eq!(
+            companion
+                .read_with(&cx, |host, _| host.render_count.get())
+                .expect("companion"),
+            initial_renders
+        );
+
+        panel.update(&mut cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(
+            companion
+                .read_with(&cx, |host, _| host.render_count.get())
+                .expect("companion")
+                > initial_renders
+        );
+    }
+
+    #[gpui::test]
+    async fn retained_threads_rebind_lazily_on_activation(cx: &mut TestAppContext) {
+        use agent_client_protocol::v1::schema as acp;
+
+        let (_, panel, mut cx) = setup(cx).await;
+        let source = cx.window_handle();
+        type_draft_prompt(&panel, "Thread A", &mut cx);
+        let thread_a_id = panel
+            .read_with(&cx, |panel, cx| panel.active_thread_id(cx))
+            .expect("thread A id");
+        let thread_a_conv = panel
+            .read_with(&cx, |panel, _| panel.active_conversation_view().cloned())
+            .expect("thread A view");
+
+        open_draft_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let thread_b_conv = panel
+            .read_with(&cx, |panel, _| panel.active_conversation_view().cloned())
+            .expect("thread B view");
+        assert!(panel.read_with(&cx, |panel, _| {
+            panel.retained_threads().contains_key(&thread_a_id)
+        }));
+
+        let companion = detach(&panel, &mut cx);
+        assert_eq!(
+            thread_a_conv.read_with(&cx, |view, _| view.window_handle()),
+            source
+        );
+        assert_eq!(
+            thread_b_conv.read_with(&cx, |view, _| view.window_handle()),
+            companion.into()
+        );
+
+        let mut companion_cx = VisualTestContext::from_window(companion.into(), &cx);
+        let agent = thread_a_conv.read_with(&companion_cx, |view, _| view.agent_key().clone());
+        panel.update_in(&mut companion_cx, |panel, window, cx| {
+            panel.load_agent_thread(
+                agent,
+                thread_a_id,
+                None,
+                None,
+                true,
+                crate::AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        });
+        companion_cx.run_until_parked();
+
+        assert_eq!(
+            thread_a_conv.read_with(&companion_cx, |view, _| view.window_handle()),
+            companion.into()
+        );
+        companion_cx.simulate_input(" updated");
+        companion_cx.run_until_parked();
+        assert_eq!(
+            panel
+                .read_with(&companion_cx, |panel, cx| panel
+                    .editor_text(thread_a_id, cx))
+                .as_deref(),
+            Some("Thread A updated")
+        );
+
+        let streaming_conn = StubAgentConnection::new().with_agent_id("streaming-agent".into());
+        let complete = streaming_conn.defer_next_prompt_response();
+        crate::test_support::open_thread_with_custom_connection(
+            &panel,
+            streaming_conn.clone(),
+            &mut companion_cx,
+        );
+        crate::test_support::send_message(&panel, &mut companion_cx);
+        let streaming_thread = panel
+            .read_with(&companion_cx, |panel, cx| panel.active_agent_thread(cx))
+            .expect("streaming thread");
+        let streaming_session =
+            streaming_thread.read_with(&companion_cx, |thread, _| thread.session_id().clone());
+        let streaming_id = panel
+            .read_with(&companion_cx, |panel, cx| panel.active_thread_id(cx))
+            .expect("streaming thread id");
+
+        open_draft_with_connection(&panel, StubAgentConnection::new(), &mut companion_cx);
+        assert!(panel.read_with(&companion_cx, |panel, _| {
+            panel.retained_threads().contains_key(&streaming_id)
+        }));
+
+        companion
+            .update(&mut cx, |host, window, cx| host.return_to_dock(window, cx))
+            .expect("return to dock");
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            streaming_conn.send_update(
+                streaming_session,
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    "Docked streaming update".into(),
+                )),
+                cx,
+            );
+        });
+        complete
+            .send(Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)))
+            .expect("complete streaming response");
+        cx.run_until_parked();
+
+        streaming_thread.read_with(&cx, |thread, cx| {
+            assert_ne!(thread.status(), acp_thread::ThreadStatus::Generating);
+            let transcript: String = thread
+                .entries()
+                .iter()
+                .map(|entry| entry.to_markdown(cx))
+                .collect();
+            assert!(transcript.contains("Docked streaming update"));
+        });
+    }
+
+    #[gpui::test]
+    async fn detached_ui_host_observers_prune_after_entity_drop(cx: &mut TestAppContext) {
+        struct ProbeSource;
+        impl gpui::EventEmitter<()> for ProbeSource {}
+
+        struct ProbeGlobal;
+        impl Global for ProbeGlobal {}
+
+        struct TempObserver;
+
+        let (_, panel, mut cx) = setup(cx).await;
+        let _companion = detach(&panel, &mut cx);
+        let host = panel.read_with(&cx, |panel, _| panel.ui_host().clone());
+
+        let observe_count = Rc::new(Cell::new(0usize));
+        let subscribe_count = Rc::new(Cell::new(0usize));
+        let global_count = Rc::new(Cell::new(0usize));
+
+        cx.update(|_, cx| cx.set_global(ProbeGlobal));
+        let source = cx.update(|_, cx| cx.new(|_| ProbeSource));
+        let temp = cx.update(|window, cx| {
+            let observe_count = observe_count.clone();
+            let subscribe_count = subscribe_count.clone();
+            let global_count = global_count.clone();
+            cx.new(|cx| {
+                host.observe_in(cx, &source, window, move |_, _, _, _| {
+                    observe_count.set(observe_count.get() + 1);
+                })
+                .detach();
+                host.subscribe_in(cx, &source, window, move |_, _, _, _, _| {
+                    subscribe_count.set(subscribe_count.get() + 1);
+                })
+                .detach();
+                host.observe_global_in::<ProbeGlobal, _>(cx, window, move |_, _, _| {
+                    global_count.set(global_count.get() + 1);
+                })
+                .detach();
+                TempObserver
+            })
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            source.update(cx, |_, cx| {
+                cx.notify();
+                cx.emit(());
+            });
+            cx.update_global::<ProbeGlobal, _>(|_, _| {});
+        });
+        cx.run_until_parked();
+
+        assert_eq!(observe_count.get(), 1);
+        assert_eq!(subscribe_count.get(), 1);
+        assert_eq!(global_count.get(), 1);
+
+        drop(temp);
+        cx.run_until_parked();
+
+        for _ in 0..2 {
+            cx.update(|_, cx| {
+                source.update(cx, |_, cx| {
+                    cx.notify();
+                    cx.emit(());
+                });
+                cx.update_global::<ProbeGlobal, _>(|_, _| {});
+            });
+            cx.run_until_parked();
+        }
+
+        assert_eq!(observe_count.get(), 1);
+        assert_eq!(subscribe_count.get(), 1);
+        assert_eq!(global_count.get(), 1);
+    }
 }
 
 impl Render for AgentWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self
-            .host
-            .workspace()
-            .upgrade()
-            .map(|workspace| {
-                let workspace = workspace.read(cx);
-                format!(
-                    "Agent — {}",
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).root_name_str().to_string())
-                        .unwrap_or_else(|| "Zed".into())
-                )
-            })
-            .unwrap_or_else(|| "Agent".into());
-        window.set_window_title(&title);
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
+        let title = self.title.clone();
         self.titlebar.update(cx, |titlebar, _| {
             titlebar.set_children([h_flex()
                 .w_full()
@@ -1183,7 +1491,7 @@ impl Render for AgentWindow {
                 .into_any_element()])
         });
         let font = theme_settings::setup_ui_font(window, cx);
-        let mut root = v_flex()
+        let root = v_flex()
             .size_full()
             .font(font)
             .text_color(cx.theme().colors().text)
@@ -1192,7 +1500,15 @@ impl Render for AgentWindow {
             .child(self.titlebar.clone())
             .when(
                 self.host.detached_window().map(Into::into) == Some(window.window_handle()),
-                |root| root.child(div().flex_1().min_h_0().child(self.panel.clone())),
+                |root| {
+                    root.child(
+                        div().flex_1().min_h_0().child(
+                            self.panel
+                                .clone()
+                                .cached(gpui::StyleRefinement::default().v_flex().size_full()),
+                        ),
+                    )
+                },
             )
             .on_action(cx.listener(|this, _: &ReturnAgentToDock, window, cx| {
                 this.return_to_dock(window, cx)
@@ -1249,14 +1565,11 @@ impl Render for AgentWindow {
                 )
                 .with_priority(2)
             }));
-        if let Some(workspace) = self.host.workspace().upgrade() {
-            root = workspace.update(cx, |workspace, cx| {
-                let context = workspace.key_context(cx);
-                workspace
-                    .add_workspace_actions_listeners(root, window, cx)
-                    .key_context(context)
-            });
-        }
+        let mut key_context = gpui::KeyContext::new_with_defaults(cx.platform_info().os);
+        key_context.add("Workspace");
+        key_context.add("AgentWindow");
+        key_context.set("keyboard_layout", cx.keyboard_layout().name().to_string());
+        let root = root.key_context(key_context);
         workspace::client_side_decorations(root, window, cx)
     }
 }

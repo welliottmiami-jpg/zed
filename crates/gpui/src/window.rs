@@ -1216,6 +1216,16 @@ enum InputModality {
     Touch,
 }
 
+/// Window-level fallback for actions not handled by any element in the window.
+pub trait WindowActionFallback: 'static {
+    /// Returns whether this fallback can handle `action`.
+    fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool;
+
+    /// Attempts to handle `action`. Returns `true` if handled (stopping
+    /// propagation to global listeners), or `false` to let global listeners run.
+    fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) -> bool;
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1307,6 +1317,7 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
+    action_fallback: Option<Rc<dyn WindowActionFallback>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2432,6 +2443,7 @@ impl Window {
                 accessibility_force_disabled,
                 initial_window_title,
             ),
+            action_fallback: None,
         })
     }
 
@@ -2598,6 +2610,12 @@ impl Window {
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;
+    }
+
+    /// Registers a window-level fallback handler for actions not handled by any
+    /// element in the window's dispatch tree.
+    pub fn set_action_fallback(&mut self, fallback: Option<Rc<dyn WindowActionFallback>>) {
+        self.action_fallback = fallback;
     }
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
@@ -3584,6 +3602,10 @@ impl Window {
         self.rendered_frame
             .dispatch_tree
             .is_action_available(action, node_id)
+            || self
+                .action_fallback
+                .as_ref()
+                .is_some_and(|fallback| fallback.is_action_available(action, cx))
     }
 
     /// Determine whether the given action is available along the dispatch path to the given focus_handle.
@@ -6859,6 +6881,16 @@ impl Window {
                         return;
                     }
                 }
+            }
+        }
+
+        if let Some(fallback) = self.action_fallback.clone() {
+            cx.propagate_event = false;
+            if !fallback.dispatch_action(action, self, cx) {
+                cx.propagate_event = true;
+            }
+            if !cx.propagate_event {
+                return;
             }
         }
 

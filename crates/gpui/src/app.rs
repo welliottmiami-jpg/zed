@@ -1458,6 +1458,19 @@ impl App {
         })
     }
 
+    /// Arrange a callback to be invoked when the given entity calls `notify`,
+    /// stopping automatically when the callback returns `false`.
+    pub fn observe_while<W>(
+        &mut self,
+        entity: &Entity<W>,
+        on_notify: impl FnMut(Entity<W>, &mut App) -> bool + 'static,
+    ) -> Subscription
+    where
+        W: 'static,
+    {
+        self.observe_internal(entity, on_notify)
+    }
+
     pub(crate) fn detect_accessed_entities<R>(
         &mut self,
         callback: impl FnOnce(&mut App) -> R,
@@ -1541,6 +1554,20 @@ impl App {
         })
     }
 
+    /// Arrange for the given callback to be invoked whenever the given entity emits an event,
+    /// stopping automatically when the callback returns `false`.
+    pub fn subscribe_while<T, Event>(
+        &mut self,
+        entity: &Entity<T>,
+        on_event: impl FnMut(Entity<T>, &Event, &mut App) -> bool + 'static,
+    ) -> Subscription
+    where
+        T: 'static + EventEmitter<Event>,
+        Event: 'static,
+    {
+        self.subscribe_internal(entity, on_event)
+    }
+
     pub(crate) fn new_subscription(
         &mut self,
         key: EntityId,
@@ -1575,6 +1602,11 @@ impl App {
                 }),
             ),
         )
+    }
+
+    /// Returns whether the given window handle refers to an open window.
+    pub fn contains_window(&self, handle: AnyWindowHandle) -> bool {
+        self.window_handles.contains_key(&handle.window_id())
     }
 
     /// Returns handles to all open windows in the application.
@@ -2620,13 +2652,21 @@ impl App {
         &mut self,
         mut f: impl FnMut(&mut Self) + 'static,
     ) -> Subscription {
-        let (subscription, activate) = self.global_observers.insert_pending(
-            TypeId::of::<G>(),
-            Box::new(move |cx| {
-                f(cx);
-                true
-            }),
-        );
+        self.observe_global_while::<G>(move |cx| {
+            f(cx);
+            true
+        })
+    }
+
+    /// Register a callback to be invoked when a global of the given type is updated,
+    /// stopping automatically when the callback returns `false`.
+    pub fn observe_global_while<G: Global>(
+        &mut self,
+        f: impl FnMut(&mut Self) -> bool + 'static,
+    ) -> Subscription {
+        let (subscription, activate) = self
+            .global_observers
+            .insert_pending(TypeId::of::<G>(), Box::new(f));
         self.defer(move |_| activate());
         subscription
     }
@@ -2795,6 +2835,11 @@ impl App {
     /// this method before effects are flushed.
     pub fn propagate(&mut self) {
         self.propagate_event = true;
+    }
+
+    /// Returns whether the current event or action is still propagating.
+    pub fn is_propagating(&self) -> bool {
+        self.propagate_event
     }
 
     /// Build an action from some arbitrary data, typically a keymap entry.
@@ -3290,6 +3335,8 @@ impl App {
                     cx.end_platform_drag(window_id);
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
+                    cx.explicit_window_by_entity
+                        .retain(|_, &mut id| id != window_id);
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
                         for entity_id in tracked {
                             if let Some(windows) =

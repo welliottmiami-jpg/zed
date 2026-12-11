@@ -1261,27 +1261,36 @@ impl AgentPanel {
         self.dismiss_all_notifications(cx);
     }
 
+    fn rebind_active_base_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.base_view {
+            BaseView::Uninitialized => {}
+            BaseView::AgentThread { conversation_view } => {
+                conversation_view.update(cx, |conversation, cx| {
+                    conversation.rebind_window(window, cx)
+                });
+            }
+            BaseView::Terminal { terminal_id } => {
+                if let Some(terminal) = self.terminals.get(terminal_id) {
+                    let view = terminal.view.clone();
+                    let title_editor = terminal.title_editor.clone();
+                    let search_bar = terminal.search_bar.clone();
+                    view.update(cx, |view, cx| view.rebind_window(window, cx));
+                    if let Some(editor) = title_editor {
+                        editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
+                    }
+                    if let Some(search) = search_bar {
+                        search.update(cx, |search, cx| search.rebind_window(window, cx));
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn did_transfer_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entity_id = cx.entity_id();
         cx.set_entity_window(entity_id, Some(window.window_handle()));
-        for terminal in self.terminals.values() {
-            terminal
-                .view
-                .update(cx, |view, cx| view.rebind_window(window, cx));
-            if let Some(editor) = &terminal.title_editor {
-                editor.update(cx, |editor, cx| editor.rebind_window(window, cx));
-            }
-            if let Some(search) = &terminal.search_bar {
-                search.update(cx, |search, cx| search.rebind_window(window, cx));
-            }
-        }
-
         self.is_active = true;
-        for conversation in self.conversation_views() {
-            conversation.update(cx, |conversation, cx| {
-                conversation.rebind_window(window, cx)
-            });
-        }
+        self.rebind_active_base_view(window, cx);
         self.refresh_base_view_subscriptions(window, cx);
         self.ensure_thread_initialized(window, cx);
         cx.notify();
@@ -1886,27 +1895,38 @@ impl AgentPanel {
         &self.context_server_registry
     }
 
-    pub fn is_visible(workspace: &Entity<Workspace>, cx: &App) -> bool {
-        let workspace_read = workspace.read(cx);
-        if workspace_read
-            .panel::<AgentPanel>(cx)
-            .is_some_and(|panel| panel.read(cx).ui_host.detached_window().is_some())
-        {
+    fn is_visible_in_workspace_docks(
+        workspace: &Workspace,
+        panel_id: gpui::EntityId,
+        cx: &App,
+    ) -> bool {
+        workspace.all_docks().iter().any(|dock| {
+            dock.read(cx)
+                .visible_panel()
+                .is_some_and(|visible_panel| visible_panel.panel_id() == panel_id)
+        })
+    }
+
+    fn is_panel_visible(&self, workspace: &Entity<Workspace>, cx: &App) -> bool {
+        if self.ui_host.detached_window().is_some() {
             return true;
         }
+        let workspace_read = workspace.read(cx);
+        let Some(panel) = workspace_read.panel::<AgentPanel>(cx) else {
+            return false;
+        };
+        Self::is_visible_in_workspace_docks(workspace_read, Entity::entity_id(&panel), cx)
+    }
 
-        workspace_read
-            .panel::<AgentPanel>(cx)
-            .map(|panel| {
-                let panel_id = Entity::entity_id(&panel);
-
-                workspace_read.all_docks().iter().any(|dock| {
-                    dock.read(cx)
-                        .visible_panel()
-                        .is_some_and(|visible_panel| visible_panel.panel_id() == panel_id)
-                })
-            })
-            .unwrap_or(false)
+    pub fn is_visible(workspace: &Entity<Workspace>, cx: &App) -> bool {
+        let workspace_read = workspace.read(cx);
+        let Some(panel) = workspace_read.panel::<AgentPanel>(cx) else {
+            return false;
+        };
+        if panel.read(cx).ui_host.detached_window().is_some() {
+            return true;
+        }
+        Self::is_visible_in_workspace_docks(workspace_read, Entity::entity_id(&panel), cx)
     }
 
     /// Clear the active view, retaining any running thread in the background.
@@ -3101,7 +3121,7 @@ impl AgentPanel {
                 return false;
             }
         }
-        AgentPanel::is_visible(&workspace, cx)
+        self.is_panel_visible(&workspace, cx)
     }
 
     fn terminal_surface_visible(&self, terminal_id: TerminalId) -> bool {
@@ -3126,11 +3146,11 @@ impl AgentPanel {
 
             return multi_workspace.workspace() == &workspace
                 && self.terminal_surface_visible(terminal_id)
-                && AgentPanel::is_visible(&workspace, cx);
+                && self.is_panel_visible(&workspace, cx);
         }
 
         self.workspace.upgrade().is_some_and(|workspace| {
-            self.terminal_surface_visible(terminal_id) && AgentPanel::is_visible(&workspace, cx)
+            self.terminal_surface_visible(terminal_id) && self.is_panel_visible(&workspace, cx)
         })
     }
 
@@ -4627,6 +4647,7 @@ impl AgentPanel {
             }
         }
 
+        self.rebind_active_base_view(window, cx);
         self.refresh_base_view_subscriptions(window, cx);
 
         if focus {
@@ -6240,11 +6261,7 @@ impl AgentPanel {
             let is_agent_selected = move |agent: Agent| selected_agent == agent;
 
             let workspace = self.workspace.clone();
-            let is_via_collab = workspace
-                .update(cx, |workspace, cx| {
-                    workspace.project().read(cx).is_via_collab()
-                })
-                .unwrap_or_default();
+            let is_via_collab = self.project.read(cx).is_via_collab();
 
             let focus_handle = focus_handle.clone();
             let agent_server_store = agent_server_store;
